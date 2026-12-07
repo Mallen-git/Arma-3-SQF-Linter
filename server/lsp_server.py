@@ -165,7 +165,7 @@ class SQFLanguageServer:
                         },
                         "serverInfo": {
                             "name": "arma3-sqf-linter",
-                            "version": "1.0.0",
+                            "version": "1.0.1",
                         },
                     },
                 }
@@ -413,15 +413,23 @@ class SQFLanguageServer:
         if not isinstance(cfg, dict):
             return
         pkgs = {"arma3"}
+        known_mods = (self.wiki_db.available_packages - {"arma3"}) or {
+            "cba",
+            "ace",
+            "acre",
+            "tfar",
+            "zen",
+        }
         enabled_mods = cfg.get("enabledMods")
         if isinstance(enabled_mods, dict):
-            for mod in ("cba", "ace", "acre", "zen"):
+            all_mods = known_mods | {str(k).lower() for k in enabled_mods}
+            for mod in all_mods:
                 if enabled_mods.get(mod, True):
                     pkgs.add(mod)
         elif isinstance(enabled_mods, list):
             pkgs.update(str(m).lower() for m in enabled_mods)
         else:
-            pkgs.update({"cba", "ace", "acre", "zen"})
+            pkgs.update(known_mods)
         self.wiki_db.set_enabled_packages(pkgs)
 
         ignored = cfg.get("ignoredGlobals")

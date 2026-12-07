@@ -17,7 +17,7 @@
 
 ## Overview
 
-**Arma 3 SQF Linter** brings a dedicated, zero-dependency Python Language Server (`LSP`) for SQF directly into VS Code. Powered by an offline index of **2,683 SQF commands**, **6,165+ BI / CBA / ACE3 / ACRE2 / ZEN functions**, and **300+ Event Handlers** from the [HEMTT Wiki](https://github.com/hemtt/wiki/tree/dist) (Arma 3 v2.22), it catches bugs as you type — across both open editors and your entire workspace.
+**Arma 3 SQF Linter** brings a dedicated, zero-dependency Python Language Server (`LSP`) for SQF directly into VS Code. Powered by an offline index of **2,683 SQF commands**, **6,394 BI / CBA / ACE3 / ACRE2 / TFAR / ZEN functions**, and **314 Event Handlers** from the [HEMTT Wiki](https://github.com/hemtt/wiki/tree/dist) (Arma 3 v2.22), it catches bugs as you type — across both open editors and your entire workspace.
 
 ---
 
@@ -33,7 +33,7 @@
 
 - **Accurate SQF scoping**: detects undefined local variables (`_var`) and catches outer locals leaked across isolated boundaries (`spawn`, `addEventHandler`, `addMissionEventHandler`, `addMPEventHandler`, and stored `{ ... }` code blocks) while correctly allowing synchronous inline blocks (`if`/`then`/`else`, `while`, `for`, `forEach`, `call`, `select`, `apply`, `findIf`, `waitUntil`, `try`/`catch`, `getOrDefaultCall`, `isNil`, etc.).
 - **Context-aware locals**: understands `private`, `params` (including type-sample inference), `for "_i" from ... to ... do`, C-style `for [{...}, {...}, {...}] do`, `createHashMapObject` (`_self`), ACE3 `interact_menu` magic locals (`_target`, `_player`, `_actionParams`), and engine magic locals (`_this`, `_x`, `_y`, `_forEachIndex`, `_exception`, `_thisEvent`, `_thisEventHandler`, `_thisArgs`, `_thisScript`, `_thisFSM`, `_fnc_scriptName`, etc.).
-- **Flow-sensitive type checking**: infers local variable types from literals, `params` sample arrays, assignments, and command/function return types, then validates unary/binary operands, tuple array elements, and `[args] call` / `spawn` calls against BI, CBA, ACE3, ACRE2, and ZEN signatures.
+- **Flow-sensitive type checking**: infers local variable types from literals, `params` sample arrays, assignments, and command/function return types, then validates unary/binary operands, tuple array elements, and `[args] call` / `spawn` calls against BI, CBA, ACE3, ACRE2, TFAR, and ZEN signatures.
 - **Optional hygiene checks**: enable warnings for assignments without `private` (`checkMissingPrivate`) and hints for unused local variables (`checkUnusedLocals`).
 
 ```sqf
@@ -59,13 +59,13 @@ Automatically scans and live-reloads workspace definitions whenever files are cr
 | **CBA / ACE / HEMTT `PREP`** | `PREP(...)`, `PREPMAIN(...)`, and `PREP_SUB(...)` macros resolved via `script_component.hpp` (`PREFIX` & `COMPONENT`) |
 | **Custom HEMTT Commands** | `.hemtt/commands/*.yml` definitions |
 | **Workspace Globals & Functions** | `TAG_fnc_*` definitions, global assignments, `setVariable` on namespaces, `publicVariable`, and `CBA_fnc_addSetting` / `CBA_settings_fnc_init` |
-| **Built-in Mod Packs** | Toggleable function databases for **CBA**, **ACE3**, **ACRE2**, and **ZEN** alongside vanilla **Arma 3 / BI** functions |
+| **Built-in Mod Packs** | Toggleable function databases for **CBA**, **ACE3**, **ACRE2**, **TFAR**, and **ZEN** alongside vanilla **Arma 3 / BI** functions |
 
 All `.sqf` files in your workspace are analyzed automatically on startup (excluding `.git`, `node_modules`, `.hemttout`, and any paths matching `sqfLinter.ignoredFiles`).
 
 ### Hover Documentation, Autocomplete & Navigation
 
-- **Rich Hover Cards**: Hover over SQF commands, BI/CBA/ACE3/ACRE2/ZEN functions (with signatures, argument/effect locality, `since` version, and HEMTT Wiki / source links), Event Handler names inside `*AddEventHandler` strings, `#define` macros, custom `CfgFunctions`/`PREP` functions, and local variables (displaying the variable's inferred type at the cursor position and declaration line).
+- **Rich Hover Cards**: Hover over SQF commands, BI/CBA/ACE3/ACRE2/TFAR/ZEN functions (with signatures, argument/effect locality, `since` version, and HEMTT Wiki / source links), Event Handler names inside `*AddEventHandler` strings, `#define` macros, custom `CfgFunctions`/`PREP` functions, and local variables (displaying the variable's inferred type at the cursor position and declaration line).
 - **Autocomplete**: Context-aware suggestions for in-scope local variables, SQF commands, custom workspace functions, and enabled mod functions.
 - **Go to Definition (`F12`)**: Jump directly to custom function source files (`CfgFunctions`, `PREP`, `TAG_fnc_*`) or local variable declarations.
 - **Syntax & Semantic Highlighting**: Combines a full SQF TextMate grammar with LSP semantic tokens to clearly distinguish control flow, language constants, built-in commands, functions, preprocessor macros, magic variables, and user locals.
@@ -117,7 +117,7 @@ All settings can be configured per-user or per-workspace under `sqfLinter.*`:
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `sqfLinter.pythonPath` | `string` | `"python3"` | Path to the Python 3 executable used to run the SQF Language Server. |
-| `sqfLinter.enabledMods` | `object` | `{ cba, ace, acre, zen: true }` | Mod function packs to recognize (`cba`, `ace`, `acre`, `zen`). Vanilla Arma 3 / BI functions are always enabled. |
+| `sqfLinter.enabledMods` | `object` | `{ cba, ace, acre, tfar, zen: true }` | Mod function packs to recognize (`cba`, `ace`, `acre`, `tfar`, `zen`). Vanilla Arma 3 / BI functions are always enabled. |
 | `sqfLinter.unknownGlobalSeverity` | `string` | `"warning"` | Severity for unknown global identifiers or functions (`"error"`, `"warning"`, `"info"`, `"off"`). |
 | `sqfLinter.typeCheckSeverity` | `string` | `"warning"` | Severity for command and function argument type mismatches (`"error"`, `"warning"`, `"info"`, `"off"`). |
 | `sqfLinter.checkMissingPrivate` | `boolean` | `false` | Warn when a local variable (`_var`) is assigned without `private` or `params`. |
@@ -134,6 +134,7 @@ All settings can be configured per-user or per-workspace under `sqfLinter.*`:
     "cba": true,
     "ace": true,
     "acre": true,
+    "tfar": true,
     "zen": false
   },
   "sqfLinter.checkMissingPrivate": true,

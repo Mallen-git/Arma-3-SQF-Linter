@@ -208,7 +208,7 @@ function getSettings() {
   const cfg = vscode.workspace.getConfiguration('sqfLinter');
   return {
     pythonPath: cfg.get('pythonPath', 'python3'),
-    enabledMods: cfg.get('enabledMods', { cba: true, ace: true, acre: true, zen: true }),
+    enabledMods: cfg.get('enabledMods', { cba: true, ace: true, acre: true, tfar: true, zen: true }),
     checkMissingPrivate: cfg.get('checkMissingPrivate', false),
     checkCommandCase: cfg.get('checkCommandCase', false),
     unknownGlobalSeverity: cfg.get('unknownGlobalSeverity', 'warning'),

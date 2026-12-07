@@ -156,7 +156,8 @@ class WikiDatabase:
         self.events: dict[str, list[dict[str, Any]]] = {}
         self.two_word_prefixes: set[str] = set()
         self.two_word_commands: dict[tuple[str, str], WikiEntry] = {}
-        self.enabled_packages: set[str] = {"arma3", "cba", "ace", "acre", "zen"}
+        self.available_packages: set[str] = {"arma3"}
+        self.enabled_packages: set[str] = {"arma3", "cba", "ace", "acre", "tfar", "zen"}
         self._load()
 
     def _load(self) -> None:
@@ -207,7 +208,9 @@ class WikiDatabase:
                 typed_signatures=tuple(v.get("typed_signatures") or ()),
             )
             self.functions[k.lower()] = entry
+            self.available_packages.add(entry.package.lower())
 
+        self.enabled_packages.update(self.available_packages)
         self.events = raw.get("events") or {}
 
     def set_enabled_packages(self, packages: set[str]) -> None:

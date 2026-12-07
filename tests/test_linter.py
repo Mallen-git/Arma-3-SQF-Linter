@@ -47,6 +47,13 @@ class WikiDbTests(unittest.TestCase):
         assert diag_log is not None
         self.assertTrue(diag_log.is_unary)
 
+        tfar = self.db.lookup("TFAR_antennas_fnc_initRadioTower")
+        self.assertIsNotNone(tfar)
+        assert tfar is not None
+        self.assertEqual(tfar.package, "tfar")
+        self.assertIn("tfar", self.db.available_packages)
+        self.assertIn("tfar", self.db.enabled_packages)
+
 
 class AnalyzerTests(unittest.TestCase):
     @classmethod

@@ -2,7 +2,7 @@
   "name": "arma-3-sqf-linter",
   "displayName": "Arma 3 - SQF Linter",
   "description": "Real-time Arma 3 SQF linter, type/scope/syntax checker, custom CfgFunctions/PREP resolver, and wiki hover documentation.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "Mallen",
   "license": "GPL-3.0",
   "repository": {
@@ -20,6 +20,7 @@
     "linter",
     "cba",
     "ace3",
+    "tfar",
     "bohemia"
   ],
   "engines": {
@@ -95,12 +96,14 @@
             "cba": true,
             "ace": true,
             "acre": true,
+            "tfar": true,
             "zen": true
           },
           "properties": {
             "cba": { "type": "boolean", "default": true },
             "ace": { "type": "boolean", "default": true },
             "acre": { "type": "boolean", "default": true },
+            "tfar": { "type": "boolean", "default": true },
             "zen": { "type": "boolean", "default": true }
           },
           "description": "Mod function packs to recognize as known functions."
