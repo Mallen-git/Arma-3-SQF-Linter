@@ -1,0 +1,150 @@
+{
+  "name": "arma3-sqf-linter",
+  "displayName": "Arma 3 SQF Linter",
+  "description": "Real-time Arma 3 SQF linter, type/scope/syntax checker, custom CfgFunctions/PREP resolver, and wiki hover documentation.",
+  "version": "0.1.0",
+  "publisher": "Mallen",
+  "license": "GPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mallen-git/Arma-3-SQF-Linter.git"
+  },
+  "homepage": "https://github.com/Mallen-git/Arma-3-SQF-Linter#readme",
+  "bugs": {
+    "url": "https://github.com/Mallen-git/Arma-3-SQF-Linter/issues"
+  },
+  "keywords": [
+    "arma",
+    "arma3",
+    "sqf",
+    "linter",
+    "cba",
+    "ace3",
+    "bohemia"
+  ],
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:sqf",
+    "workspaceContains:**/*.sqf",
+    "workspaceContains:description.ext",
+    "workspaceContains:config.cpp"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "sqf",
+        "aliases": [
+          "SQF",
+          "Arma 3 SQF",
+          "sqf"
+        ],
+        "extensions": [
+          ".sqf"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "sqf",
+        "scopeName": "source.sqf",
+        "path": "./syntaxes/sqf.tmLanguage.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "sqf",
+        "scopes": {
+          "keyword": ["keyword.control.sqf"],
+          "type": ["support.type.sqf", "support.function.command.sqf"],
+          "function": ["entity.name.function.sqf"],
+          "macro": ["entity.name.function.preprocessor.sqf"],
+          "variable": ["variable.other.local.sqf"],
+          "parameter": ["variable.parameter.sqf", "variable.language.magic.sqf"]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "sqfLinter.reloadConfigs",
+        "title": "SQF Linter: Reload Configs & Custom Functions"
+      },
+      {
+        "command": "sqfLinter.fixCommandCase",
+        "title": "SQF Linter: Fix Command Casing in Current File"
+      }
+    ],
+    "configuration": {
+      "title": "Arma 3 SQF Linter",
+      "properties": {
+        "sqfLinter.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Path to Python 3 executable used to run the SQF Language Server."
+        },
+        "sqfLinter.enabledMods": {
+          "type": "object",
+          "default": {
+            "cba": true,
+            "ace": true,
+            "acre": true,
+            "zen": true
+          },
+          "properties": {
+            "cba": { "type": "boolean", "default": true },
+            "ace": { "type": "boolean", "default": true },
+            "acre": { "type": "boolean", "default": true },
+            "zen": { "type": "boolean", "default": true }
+          },
+          "description": "Mod function packs to recognize as known functions."
+        },
+        "sqfLinter.checkMissingPrivate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Warn when a local variable (_var) is assigned without 'private' or 'params'."
+        },
+        "sqfLinter.checkCommandCase": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show info diagnostic when SQF command casing differs from the wiki canonical spelling."
+        },
+        "sqfLinter.unknownGlobalSeverity": {
+          "type": "string",
+          "enum": ["error", "warning", "info", "off"],
+          "default": "warning",
+          "description": "Severity for unknown global identifiers/functions."
+        },
+        "sqfLinter.typeCheckSeverity": {
+          "type": "string",
+          "enum": ["error", "warning", "info", "off"],
+          "default": "warning",
+          "description": "Severity for command and function argument type mismatches."
+        },
+        "sqfLinter.checkUnusedLocals": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show hint diagnostic for declared local variables that are never read."
+        },
+        "sqfLinter.ignoredGlobals": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "List of global variable names (e.g. Eden-placed objects) to ignore in unknown-global checks."
+        },
+        "sqfLinter.ignoredFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["cba_settings.sqf"],
+          "description": "List of SQF filenames or glob patterns (e.g. 'cba_settings.sqf', 'legacy/*.sqf') to ignore from linting diagnostics."
+        }
+      }
+    }
+  }
+}
