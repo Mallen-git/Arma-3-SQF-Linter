@@ -53,6 +53,10 @@ def build_vsix_manifest(pkg: dict) -> str:
     extra_props_xml = ("\n" + "\n".join(extra_props)) if extra_props else ""
 
     tags_xml = f"\n    <Tags>{tags}</Tags>" if tags else ""
+    gallery_flags = ["Public"]
+    if pkg.get("preview"):
+        gallery_flags.append("Preview")
+    gallery_flags_xml = " ".join(gallery_flags)
 
     assets = [
         '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />',
@@ -69,6 +73,7 @@ def build_vsix_manifest(pkg: dict) -> str:
     <DisplayName>{display_name}</DisplayName>
     <Description xml:space="preserve">{description}</Description>{tags_xml}
     <Categories>{categories}</Categories>
+    <GalleryFlags>{gallery_flags_xml}</GalleryFlags>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{engine}" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
