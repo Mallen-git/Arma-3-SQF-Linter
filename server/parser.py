@@ -103,22 +103,23 @@ _OP_PRECEDENCE: dict[str, int] = {
     "<=": 3,
     ">": 3,
     ">=": 3,
-    "else": 5,
-    "+": 6,
-    "-": 6,
-    "max": 6,
-    "min": 6,
-    "*": 7,
-    "/": 7,
-    "%": 7,
-    "mod": 7,
-    "atan2": 7,
-    "^": 8,
-    "#": 9,
+    ">>": 4,
+    "else": 6,
+    "+": 7,
+    "-": 7,
+    "max": 7,
+    "min": 7,
+    "*": 8,
+    "/": 8,
+    "%": 8,
+    "mod": 8,
+    "atan2": 8,
+    "^": 9,
+    "#": 10,
 }
 
-_UNARY_PREC = 10
-_DEFAULT_BINARY_PREC = 4
+_UNARY_PREC = 11
+_DEFAULT_BINARY_PREC = 5
 
 # Symbolic operators that have unary forms
 _UNARY_SYMBOLIC_OPS = {"!", "+", "-"}

@@ -213,6 +213,41 @@ class WikiDatabase:
         self.enabled_packages.update(self.available_packages)
         self.events = raw.get("events") or {}
 
+        # Fix upstream HEMTT wiki signature for CBA_fnc_notify (variadic lines + optional skippable)
+        cba_notify = self.functions.get("cba_fnc_notify")
+        if cba_notify is not None:
+            self.functions["cba_fnc_notify"] = WikiEntry(
+                name=cba_notify.name,
+                key=cba_notify.key,
+                kind=cba_notify.kind,
+                package=cba_notify.package,
+                arities=cba_notify.arities,
+                signatures=(
+                    {
+                        "arity": "unary",
+                        "signature": "CBA_fnc_notify [line1: Array, ..., [skippable: Boolean]] -> Nothing",
+                        "returns": "Nothing",
+                    },
+                    {
+                        "arity": "unary",
+                        "signature": "CBA_fnc_notify [text: String | Number, [size: Number], [color: Array], [skippable: Boolean]] -> Nothing",
+                        "returns": "Nothing",
+                    },
+                    {
+                        "arity": "unary",
+                        "signature": "CBA_fnc_notify (text: String | Number) -> Nothing",
+                        "returns": "Nothing",
+                    },
+                ),
+                desc=cba_notify.desc,
+                arg_loc=cba_notify.arg_loc,
+                effect_loc=cba_notify.effect_loc,
+                since=cba_notify.since,
+                source=cba_notify.source,
+                wiki_url=cba_notify.wiki_url,
+                typed_signatures=cba_notify.typed_signatures,
+            )
+
     def set_enabled_packages(self, packages: set[str]) -> None:
         self.enabled_packages = {p.lower() for p in packages} | {"arma3"}
 

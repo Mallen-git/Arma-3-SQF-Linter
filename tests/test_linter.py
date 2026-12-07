@@ -2193,5 +2193,627 @@ class HemttCompatibilityTests(unittest.TestCase):
             )
 
 
+class CallScopingAndPreprocessorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.db = WikiDatabase()
+
+    def _analyze(self, code: str, tmp_dir: Path | None = None, opts: AnalyzerOptions | None = None):
+        roots = [tmp_dir] if tmp_dir else []
+        reg = ConfigRegistry(roots)
+        analyzer = SQFAnalyzer(self.db, reg, roots)
+        return analyzer.analyze(code, file_path=(tmp_dir / "test.sqf") if tmp_dir else None, options=opts)
+
+    def test_call_transfers_caller_locals_to_local_function(self) -> None:
+        # Caller defines `_namespace` later inside a loop and calls `_getColorFromHex`
+        code = '''
+private _getColorFromHex = {
+    params ["_key", "_hex"];
+    _hex = toArray toUpper _hex;
+    _hex deleteAt 0;
+    private _nums = toArray "0123456789ABCDEF";
+    private _r = (_nums find (_hex select 0)) * 16 + (_nums find (_hex select 1));
+    _namespace setVariable [format ["%1_compass", _key], _r / 255];
+};
+
+{
+    private _namespace = [] call CBA_fnc_createNamespace;
+    _namespace setVariable ["main", "#FFFFFF"];
+    ["main", _namespace getVariable "main"] call _getColorFromHex;
+    _namespace setVariable ["red", "#FF0000"];
+    ["red", _namespace getVariable "red"] call _getColorFromHex;
+} forEach [1, 2, 3, 4];
+'''
+        res = self._analyze(code)
+        self.assertEqual(res.diagnostics, [], res.diagnostics)
+
+        # Mutating caller's variable without `private` pushes value/type back to caller scope
+        code_mutate = '''
+private _val = 1;
+private _fn = {
+    _val = "now_string";
+};
+call _fn;
+private _len = count _val;
+'''
+        res_mut = self._analyze(code_mutate)
+        self.assertEqual(res_mut.diagnostics, [], res_mut.diagnostics)
+
+        # Mutating WITH `private` does NOT change caller's variable type
+        code_private_shadow = '''
+private _val = 1;
+private _fn = {
+    private _val = "shadowed";
+    hint _val;
+};
+call _fn;
+private _n = _val + 1;
+'''
+        res_priv = self._analyze(code_private_shadow)
+        self.assertEqual(res_priv.diagnostics, [], res_priv.diagnostics)
+
+        # Calling at a site where the variable is NOT defined still flags LNT001
+        code_missing_at_second = '''
+private _fn = { hint str _shared; };
+{
+    private _shared = 1;
+    call _fn;
+} forEach [1];
+call _fn;
+'''
+        res_miss = self._analyze(code_missing_at_second)
+        self.assertTrue(
+            any(d.code == "LNT001" and "_shared" in d.message for d in res_miss.diagnostics),
+            res_miss.diagnostics,
+        )
+
+        # Spawning a local code block still enforces isolated scope (LNT006)
+        code_spawn_fn = '''
+private _outer = 123;
+private _fn = { hint str _outer; };
+[] spawn _fn;
+'''
+        res_spawn = self._analyze(code_spawn_fn)
+        self.assertTrue(
+            any(d.code == "LNT006" and "_outer" in d.message for d in res_spawn.diagnostics),
+            res_spawn.diagnostics,
+        )
+
+        # Recursive local function and if/else branch assignment work cleanly
+        code_rec_and_branch = '''
+private _rec = {
+    if (_n > 0) then {
+        _n = _n - 1;
+        call _rec;
+    };
+};
+private _n = 3;
+call _rec;
+
+private _cb = {};
+if (true) then {
+    _cb = { _n = _n + 1; };
+} else {
+    _cb = { _n = _n + 2; };
+};
+call _cb;
+hint str _n;
+'''
+        res_rec = self._analyze(code_rec_and_branch)
+        self.assertEqual(res_rec.diagnostics, [], res_rec.diagnostics)
+
+    def test_privateall_disables_parent_local_inheritance(self) -> None:
+        # Reading outer local after privateAll -> LNT006
+        res_inline = self._analyze("private _a = 1; call { privateAll; hint str _a; };")
+        self.assertTrue(
+            any(d.code == "LNT006" and "_a" in d.message for d in res_inline.diagnostics),
+            res_inline.diagnostics,
+        )
+
+        # Reading caller local inside called _fn after privateAll -> LNT006
+        res_fn = self._analyze("private _fn = { privateAll; hint str _a; }; private _a = 1; call _fn;")
+        self.assertTrue(
+            any(d.code == "LNT006" and "_a" in d.message for d in res_fn.diagnostics),
+            res_fn.diagnostics,
+        )
+
+        # Assigning after privateAll creates inner local and does NOT alter outer variable type
+        code_isolated_assign = '''
+private _a = 1;
+private _fn = {
+    privateAll;
+    _a = "inner_only";
+    hint (_a + str _this);
+};
+[42] call _fn;
+private _n = _a + 2;
+'''
+        res_iso = self._analyze(code_isolated_assign)
+        self.assertEqual(res_iso.diagnostics, [], res_iso.diagnostics)
+
+    def test_cross_file_sync_call_locals_for_global_code_and_functions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "functions").mkdir()
+            (root / "description.ext").write_text(
+                '''
+class CfgFunctions {
+    class TEST {
+        class Core {
+            file = "functions";
+            class helper {};
+            class strictHelper {};
+        };
+    };
+};
+''',
+                encoding="utf-8",
+            )
+            (root / "init.sqf").write_text(
+                '''
+my_specCheck = configFile call {
+    if (isClass (_this >> "CfgPatches" >> "tfar_core")) exitWith { {_player getVariable ["TFAR_forceSpectator", false]} };
+    {false};
+};
+''',
+                encoding="utf-8",
+            )
+            (root / "caller.sqf").write_text(
+                '''
+params ["_player"];
+private _ok = !(my_specCheck || {false});
+call TEST_fnc_helper;
+call TEST_fnc_strictHelper;
+_ok
+''',
+                encoding="utf-8",
+            )
+            (root / "functions" / "fn_helper.sqf").write_text(
+                '''
+if (alive _player) then {
+    hint name _player;
+};
+''',
+                encoding="utf-8",
+            )
+            (root / "functions" / "fn_strictHelper.sqf").write_text(
+                '''
+privateAll;
+hint name _player;
+''',
+                encoding="utf-8",
+            )
+
+            srv = SQFLanguageServer()
+            srv.set_workspace_roots([root])
+            msgs = srv._analyze_workspace_files()
+            by_name = {Path(m["params"]["uri"].replace("file://", "")).name: m["params"]["diagnostics"] for m in msgs}
+            self.assertEqual(by_name["init.sqf"], [], by_name["init.sqf"])
+            self.assertEqual(by_name["caller.sqf"], [], by_name["caller.sqf"])
+            self.assertEqual(by_name["fn_helper.sqf"], [], by_name["fn_helper.sqf"])
+            self.assertTrue(
+                any(d["code"] == "LNT006" and "_player" in d["message"] for d in by_name["fn_strictHelper.sqf"]),
+                by_name["fn_strictHelper.sqf"],
+            )
+
+    def test_pboprefix_hemtt_include_and_cba_macro_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".hemtt").mkdir()
+            (root / ".hemtt" / "project.toml").write_text(
+                'name = "Test Mod"\nprefix = "my_mod"\nmainprefix = "z"\n',
+                encoding="utf-8",
+            )
+            (root / "include" / "x" / "cba" / "addons" / "main").mkdir(parents=True)
+            (root / "include" / "a3" / "ui_f" / "hpp").mkdir(parents=True)
+            (root / "addons" / "main").mkdir(parents=True)
+            (root / "addons" / "buddy" / "functions").mkdir(parents=True)
+
+            (root / "include" / "x" / "cba" / "addons" / "main" / "script_macros_common.hpp").write_text(
+                '''
+#ifndef MAINPREFIX
+    #define MAINPREFIX x
+#endif
+#ifndef SUBPREFIX
+    #define SUBPREFIX addons
+#endif
+#define DOUBLES(var1,var2) var1##_##var2
+#define TRIPLES(var1,var2,var3) var1##_##var2##_##var3
+#define QUOTE(var1) #var1
+#define ADDON DOUBLES(PREFIX,COMPONENT)
+#define GVAR(var1) DOUBLES(ADDON,var1)
+#define EGVAR(var1,var2) TRIPLES(PREFIX,var1,var2)
+#define QGVAR(var1) QUOTE(GVAR(var1))
+#define QEGVAR(var1,var2) QUOTE(EGVAR(var1,var2))
+#define FUNC(var1) TRIPLES(ADDON,fnc,var1)
+#define EFUNC(var1,var2) TRIPLES(DOUBLES(PREFIX,var1),fnc,var2)
+#define QFUNC(var1) QUOTE(FUNC(var1))
+#define LSTRING(var1) QUOTE(TRIPLES(STR,ADDON,var1))
+#define PATHTOF_SYS(var1,var2,var3) \\MAINPREFIX\\var1\\SUBPREFIX\\var2\\var3
+#define PATHTOF(var1) PATHTOF_SYS(PREFIX,COMPONENT,var1)
+#define QPATHTOF(var1) QUOTE(PATHTOF(var1))
+#define LOG_PREFIX format ['[%1] (%2)', toUpper 'PREFIX', 'COMPONENT']
+''',
+                encoding="utf-8",
+            )
+            (root / "include" / "a3" / "ui_f" / "hpp" / "defineDIKCodes.inc").write_text(
+                "#define DIK_MINUS 0x0C /* - on main keyboard */\n",
+                encoding="utf-8",
+            )
+            (root / "addons" / "main" / "$PBOPREFIX$").write_text("z\\my_mod\\addons\\main\n", encoding="utf-8")
+            (root / "addons" / "main" / "script_mod.hpp").write_text(
+                "#define MAINPREFIX z\n#define PREFIX my_mod\n#define ADDON_MAIN my_mod_main\n",
+                encoding="utf-8",
+            )
+            (root / "addons" / "main" / "script_macros.hpp").write_text(
+                '''
+#include "\\x\\cba\\addons\\main\\script_macros_common.hpp"
+#undef PREP
+#define PREP(fncName) [QPATHTOF(functions\\DOUBLES(fnc,fncName).sqf), QFUNC(fncName)] call CBA_fnc_compileFunction
+''',
+                encoding="utf-8",
+            )
+            (root / "addons" / "main" / "script_component.hpp").write_text(
+                '#define COMPONENT main\n#include "\\z\\my_mod\\addons\\main\\script_mod.hpp"\n#include "\\z\\my_mod\\addons\\main\\script_macros.hpp"\n',
+                encoding="utf-8",
+            )
+            (root / "addons" / "main" / "XEH_preInit.sqf").write_text(
+                '#include "script_component.hpp"\nADDON = true;\n',
+                encoding="utf-8",
+            )
+
+            (root / "addons" / "buddy" / "$PBOPREFIX$").write_text("z\\my_mod\\addons\\buddy\n", encoding="utf-8")
+            (root / "addons" / "buddy" / "script_component.hpp").write_text(
+                '#define COMPONENT buddy\n#include "\\z\\my_mod\\addons\\main\\script_mod.hpp"\n#include "\\z\\my_mod\\addons\\main\\script_macros.hpp"\n#define MAX_DIST 50\n',
+                encoding="utf-8",
+            )
+            (root / "addons" / "buddy" / "functions" / "script_component.hpp").write_text(
+                '#include "\\z\\my_mod\\addons\\buddy\\script_component.hpp"\n',
+                encoding="utf-8",
+            )
+            (root / "addons" / "buddy" / "XEH_PREP.hpp").write_text(
+                "PREP(pairBuddies);\n",
+                encoding="utf-8",
+            )
+            (root / "addons" / "buddy" / "settings.inc.sqf").write_text(
+                '''
+[
+    QGVAR(enabled),
+    "CHECKBOX",
+    LSTRING(enabled),
+    "My Mod",
+    true
+] call CBA_fnc_addSetting;
+private _d = MAX_DIST;
+hint str _d;
+''',
+                encoding="utf-8",
+            )
+            (root / "addons" / "buddy" / "XEH_preInit.sqf").write_text(
+                '''
+#include "script_component.hpp"
+ADDON = false;
+if !(ADDON_MAIN) exitWith {};
+#include "XEH_PREP.hpp"
+#include "\\a3\\ui_f\\hpp\\defineDIKCodes.inc"
+#include "settings.inc.sqf"
+GVAR(key) = DIK_MINUS;
+ADDON = true;
+''',
+                encoding="utf-8",
+            )
+            (root / "addons" / "buddy" / "functions" / "fnc_pairBuddies.sqf").write_text(
+                '''
+#include "script_component.hpp"
+if (GVAR(enabled)) then {
+    private _icon = QPATHTOF(UI\\buddy_dot.paa);
+    private _lbl = LOG_PREFIX;
+    private _k = GVAR(key) + 1;
+    if (!isNil QGVAR(customHook) && {GVAR(customHook) isEqualType {}}) then {
+        call GVAR(customHook);
+    };
+    hint format ["%1 %2 %3", _icon, _lbl, _k];
+};
+call FUNC(pairBuddies);
+''',
+                encoding="utf-8",
+            )
+
+            srv = SQFLanguageServer()
+            srv.set_workspace_roots([root])
+            self.assertIsNotNone(srv.config_registry.get_function("my_mod_buddy_fnc_pairBuddies"))
+            msgs = srv._analyze_workspace_files()
+            for m in msgs:
+                self.assertEqual(
+                    m["params"]["diagnostics"],
+                    [],
+                    f"Unexpected diagnostics in {m['params']['uri']}: {m['params']['diagnostics']}",
+                )
+
+    def test_cba_fallback_macros_without_vendored_headers(self) -> None:
+        code = '''
+#define PREFIX mymod
+#define COMPONENT core
+ADDON = false;
+PREP(run);
+[QGVAR(enabled), "CHECKBOX", LSTRING(enabled), "MyMod", true] call CBA_fnc_addSetting;
+private _icon = QPATHTOF(UI\\dot.paa);
+if (GVAR(enabled)) then {
+    hint format ["%1 %2", _icon, QFUNC(run)];
+};
+ADDON = true;
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "script_component.hpp").write_text("#define PREFIX mymod\n#define COMPONENT core\n", encoding="utf-8")
+            (root / "XEH_PREP.hpp").write_text("PREP(run);\n", encoding="utf-8")
+            res = self._analyze(code, tmp_dir=root)
+            self.assertEqual(res.diagnostics, [], res.diagnostics)
+
+    def test_cba_fnc_notify_variadic_lines_and_validation(self) -> None:
+        valid_code = '''
+"Banana" call CBA_fnc_notify;
+42 call CBA_fnc_notify;
+["Banana"] call CBA_fnc_notify;
+["Banana", 1.5] call CBA_fnc_notify;
+["Banana", 1.5, [1, 1, 0, 1]] call CBA_fnc_notify;
+["Banana", 1.5, [1, 1, 0, 1], true] call CBA_fnc_notify;
+["Banana", true] call CBA_fnc_notify;
+[["Banana", 1.5, [1, 1, 0, 1]], ["Not Apple"], true] call CBA_fnc_notify;
+[["Title", 2], ["Line 2"], ["Line 3"], ["Line 4"], ["Line 5"], false] call CBA_fnc_notify;
+'''
+        res = self._analyze(valid_code)
+        self.assertEqual(res.diagnostics, [], res.diagnostics)
+
+        invalid_cases = [
+            'objNull call CBA_fnc_notify;',
+            'true call CBA_fnc_notify;',
+            '["Banana", "bad_size"] call CBA_fnc_notify;',
+            '["Banana", 1.5, "bad_color"] call CBA_fnc_notify;',
+            '["Banana", 1.5, [1, "bad_channel", 0]] call CBA_fnc_notify;',
+            '[["Line 1", "bad_size"], ["Line 2"]] call CBA_fnc_notify;',
+            '[["Line 1"], true, ["Line 2"]] call CBA_fnc_notify;',
+            '[[objNull]] call CBA_fnc_notify;',
+        ]
+        for bad in invalid_cases:
+            res_bad = self._analyze(bad)
+            self.assertTrue(
+                any(d.code == "LNT008" for d in res_bad.diagnostics),
+                f"Expected LNT008 for {bad!r}, got {res_bad.diagnostics}",
+            )
+
+        # Hover signature reflects variadic lines rather than broken `content: Number`
+        fn = self.db.get_function("CBA_fnc_notify")
+        self.assertIsNotNone(fn)
+        assert fn is not None
+        md = fn.format_hover_markdown()
+        self.assertIn("line1: Array, ...", md)
+        self.assertNotIn("content: Number", md)
+
+    def test_inline_suppression_directives_and_disabled_rules(self) -> None:
+        # 1. disable-next-line suppresses only the specified code on the next line
+        code_next = '''
+// sqf-disable-next-line LNT004 -- external global
+private _a = externalGlobal + _missingLocal;
+private _b = externalGlobal2;
+hint str [_a, _b];
+'''
+        res_next = self._analyze(code_next)
+        codes_and_lines = [(d.line, d.code) for d in res_next.diagnostics]
+        self.assertNotIn((2, "LNT004"), codes_and_lines)
+        self.assertIn((2, "LNT001"), codes_and_lines)
+        self.assertIn((3, "LNT004"), codes_and_lines)
+
+        # 2. Stacked disable-next-line and comma-separated codes + disable-line + wildcard
+        code_multi = '''
+// sqf-disable-next-line LNT004
+// sqf-disable-next-line LNT001
+private _a = externalGlobal + _missingLocal;
+private _b = externalGlobal2 + _missing2; // sqf-disable-line LNT004, LNT001
+// sqf-disable-next-line
+private _c = 1 + "bad" + unknownEverywhere + _undefAll;
+hint str [_a, _b, _c];
+'''
+        res_multi = self._analyze(code_multi)
+        self.assertEqual(res_multi.diagnostics, [], res_multi.diagnostics)
+
+        # 3. Block sqf-disable / sqf-enable
+        code_block = '''
+// sqf-disable LNT004
+hint str extOne;
+hint str extTwo;
+// sqf-enable LNT004
+hint str extThree;
+'''
+        res_block = self._analyze(code_block)
+        self.assertEqual([(d.line, d.code) for d in res_block.diagnostics], [(5, "LNT004")])
+
+        # 4. File-wide suppression
+        code_file = '''
+// sqf-disable-file LNT004
+hint str extOne;
+hint str extTwo;
+hint str _stillUndef;
+'''
+        res_file = self._analyze(code_file)
+        self.assertEqual([(d.line, d.code) for d in res_file.diagnostics], [(4, "LNT001")])
+
+        # 5. Comment inside a string literal must NOT suppress diagnostics
+        code_in_str = '''
+private _s = "// sqf-disable-line LNT004";
+hint str extStillFlagged;
+hint _s;
+'''
+        res_str = self._analyze(code_in_str)
+        self.assertTrue(any(d.code == "LNT004" for d in res_str.diagnostics), res_str.diagnostics)
+
+        # 6. disabledRules via AnalyzerOptions / LSP configuration
+        srv = SQFLanguageServer()
+        srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeConfiguration",
+            "params": {"settings": {"disabledRules": ["lnt004"]}},
+        })
+        uri = "file:///tmp/disabled_rule.sqf"
+        msgs = srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "sqf",
+                    "version": 1,
+                    "text": "hint str extOne;\nhint str _undefLocal;\n",
+                }
+            },
+        })
+        diags = msgs[0]["params"]["diagnostics"]
+        self.assertEqual([d["code"] for d in diags], ["LNT001"])
+
+    def test_suppression_code_actions_and_smart_append(self) -> None:
+        srv = SQFLanguageServer()
+        uri = "file:///tmp/suppress_actions.sqf"
+        code = (
+            '    private _x1 = extGlobal + _missingVar;\n'
+            '    hint str _x1;\n'
+        )
+        srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "sqf", "version": 1, "text": code}},
+        })
+
+        # Request code actions on `extGlobal` (LNT004)
+        ca_resp = srv.handle_message({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 20}, "end": {"line": 0, "character": 20}},
+                "context": {},
+            },
+        })
+        actions = ca_resp[0]["result"]
+        titles = [a["title"] for a in actions]
+        self.assertIn("Suppress LNT004 on this line", titles)
+        self.assertIn("Ignore global 'extGlobal' in workspace settings", titles)
+        self.assertIn("Suppress LNT004 in this file", titles)
+        self.assertIn("Disable rule LNT004 in workspace settings", titles)
+
+        # Verify command payloads
+        ign_act = next(a for a in actions if a["title"] == "Ignore global 'extGlobal' in workspace settings")
+        self.assertEqual(ign_act["command"]["command"], "sqfLinter.addIgnoredGlobal")
+        self.assertEqual(ign_act["command"]["arguments"], ["extGlobal"])
+        dis_act = next(a for a in actions if a["title"] == "Disable rule LNT004 in workspace settings")
+        self.assertEqual(dis_act["command"]["command"], "sqfLinter.disableRule")
+        self.assertEqual(dis_act["command"]["arguments"], ["LNT004"])
+
+        # Apply line suppression edit (preserves 4-space indentation) and verify LNT004 is gone
+        line_act = next(a for a in actions if a["title"] == "Suppress LNT004 on this line")
+        te = line_act["edit"]["changes"][uri][0]
+        self.assertEqual(te["newText"], "    // sqf-disable-next-line LNT004\n")
+        code2 = te["newText"] + code
+        msgs2 = srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": code2}]},
+        })
+        self.assertEqual([d["code"] for d in msgs2[0]["params"]["diagnostics"]], ["LNT001"])
+
+        # Now request code action on `_missingVar` (line 1) -> should append `, LNT001` to existing comment!
+        ca_resp2 = srv.handle_message({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 1, "character": 34}, "end": {"line": 1, "character": 34}},
+                "context": {},
+            },
+        })
+        actions2 = ca_resp2[0]["result"]
+        line_act2 = next(a for a in actions2 if a["title"] == "Suppress LNT001 on this line")
+        te2 = line_act2["edit"]["changes"][uri][0]
+        self.assertEqual(te2["range"]["start"]["line"], 0)
+        self.assertEqual(te2["newText"], "    // sqf-disable-next-line LNT004, LNT001")
+
+        # Applying that edit leaves zero diagnostics!
+        code3 = te2["newText"] + "\n" + code
+        msgs3 = srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": code3}]},
+        })
+        self.assertEqual(msgs3[0]["params"]["diagnostics"], [])
+
+    def test_subfolder_root_prefix_resolution_config_precedence_and_ignore_private_warning(self) -> None:
+        # 1. `>>` has lower precedence than `select` (e.g. `_config >> ["a", "b"] select cond`)
+        code_prec = '''
+private _cfg = configFile >> "CfgWeapons";
+private _name = getText (_cfg >> ["displayName", "displayNameShort"] select true);
+hint _name;
+'''
+        res_prec = self._analyze(code_prec)
+        self.assertEqual(res_prec.diagnostics, [], res_prec.diagnostics)
+
+        # 2. CBA/ACE `//IGNORE_PRIVATE_WARNING ["_player"];` suppresses undefined local inside block
+        code_ipw = '''
+private _cb = {
+    //IGNORE_PRIVATE_WARNING ["_player"];
+    _player distance [0, 0, 0] < 10
+};
+hint str _cb;
+'''
+        res_ipw = self._analyze(code_ipw)
+        self.assertEqual(res_ipw.diagnostics, [], res_ipw.diagnostics)
+
+        # 3. Opening an addon subfolder still resolves parent .hemtt/project.toml, $PBOPREFIX$, and include/,
+        #    and `#define PREP(fncName)` in script_macros.hpp does NOT register a fake `*_fnc_fncname`.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".hemtt").mkdir()
+            (root / ".hemtt" / "project.toml").write_text(
+                'name = "Sub"\nprefix = "sub_mod"\nmainprefix = "z"\n',
+                encoding="utf-8",
+            )
+            (root / "include" / "x" / "cba" / "addons" / "main").mkdir(parents=True)
+            (root / "include" / "x" / "cba" / "addons" / "main" / "script_macros_common.hpp").write_text(
+                "#define DOUBLES(a,b) a##_##b\n#define TRIPLES(a,b,c) a##_##b##_##c\n#define ADDON DOUBLES(PREFIX,COMPONENT)\n#define GVAR(v) DOUBLES(ADDON,v)\n#define FUNC(v) TRIPLES(ADDON,fnc,v)\n",
+                encoding="utf-8",
+            )
+            (root / "addons" / "main").mkdir(parents=True)
+            (root / "addons" / "main" / "$PBOPREFIX$").write_text("z\\sub_mod\\addons\\main\n", encoding="utf-8")
+            (root / "addons" / "main" / "script_mod.hpp").write_text("#define PREFIX sub_mod\n", encoding="utf-8")
+            (root / "addons" / "main" / "script_macros.hpp").write_text(
+                '#include "\\x\\cba\\addons\\main\\script_macros_common.hpp"\n#define PREP(fncName) FUNC(fncName) = {}\n',
+                encoding="utf-8",
+            )
+            (root / "addons" / "main" / "script_component.hpp").write_text(
+                '#define COMPONENT main\n#include "\\z\\sub_mod\\addons\\main\\script_mod.hpp"\n#include "\\z\\sub_mod\\addons\\main\\script_macros.hpp"\n',
+                encoding="utf-8",
+            )
+            (root / "addons" / "cargo").mkdir(parents=True)
+            (root / "addons" / "cargo" / "$PBOPREFIX$").write_text("z\\sub_mod\\addons\\cargo\n", encoding="utf-8")
+            (root / "addons" / "cargo" / "script_component.hpp").write_text(
+                '#define COMPONENT cargo\n#include "\\z\\sub_mod\\addons\\main\\script_mod.hpp"\n#include "\\z\\sub_mod\\addons\\main\\script_macros.hpp"\n',
+                encoding="utf-8",
+            )
+            cargo_sqf = root / "addons" / "cargo" / "XEH_preInit.sqf"
+            cargo_sqf.write_text('#include "script_component.hpp"\nGVAR(ready) = true;\nhint str GVAR(ready);\n', encoding="utf-8")
+
+            # Open ONLY the `addons/cargo` subfolder as workspace root
+            srv_sub = SQFLanguageServer()
+            srv_sub.set_workspace_roots([root / "addons" / "cargo"])
+            res_sub = srv_sub.analyzer.analyze(cargo_sqf.read_text(encoding="utf-8"), file_path=cargo_sqf)
+            self.assertEqual(res_sub.diagnostics, [], res_sub.diagnostics)
+            self.assertIn("PREFIX", res_sub.macros)
+            self.assertEqual(res_sub.macros["PREFIX"].body, "sub_mod")
+
+            # Verify ConfigRegistry on full root does NOT register fake `sub_mod_main_fnc_fncname`
+            reg_full = ConfigRegistry([root])
+            self.assertIsNone(reg_full.get_function("sub_mod_main_fnc_fncname"))
+
+
 if __name__ == "__main__":
     unittest.main()

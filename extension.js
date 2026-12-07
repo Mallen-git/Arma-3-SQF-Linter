@@ -228,10 +228,109 @@ function getSettings() {
     typeCheckSeverity: cfg.get('typeCheckSeverity', 'warning'),
     checkUnusedLocals: cfg.get('checkUnusedLocals', false),
     ignoredGlobals: cfg.get('ignoredGlobals', []),
+    disabledRules: cfg.get('disabledRules', []),
     ignoredFiles: cfg.get('ignoredFiles', ['cba_settings.sqf']),
     hemttCompatibility,
     hemttCompatibilityActive: resolveHemttCompatibility(hemttCompatibility),
   };
+}
+
+function appendCodeToDirectiveLine(lineText, directiveKind, code) {
+  const re = new RegExp(`^([ \\t]*//\\s*sqf-${directiveKind}\\b(?:\\s*:?\\s*))(.*)$`, 'i');
+  const m = re.exec(lineText);
+  if (!m) return null;
+  const prefix = m[1];
+  const tail = m[2];
+  let codePart = tail;
+  let reasonPart = '';
+  const dashIdx = tail.indexOf('--');
+  if (dashIdx !== -1) {
+    codePart = tail.slice(0, dashIdx);
+    reasonPart = ' ' + tail.slice(dashIdx).trimStart();
+  }
+  const existingCodes = [];
+  const extraTokens = [];
+  for (const tok of codePart.trim().split(/[\s,]+/)) {
+    if (!tok) continue;
+    if (extraTokens.length === 0 && /^[A-Za-z]{2,4}\d{3}$/.test(tok)) {
+      existingCodes.push(tok.toUpperCase());
+    } else {
+      extraTokens.push(tok);
+    }
+  }
+  if (existingCodes.length === 0) return null;
+  const codeUp = code.toUpperCase();
+  if (!existingCodes.includes(codeUp)) {
+    existingCodes.push(codeUp);
+  }
+  const sep = /[ \t]$/.test(prefix) ? '' : ' ';
+  const extraSuffix = extraTokens.length > 0 ? ' ' + extraTokens.join(' ') : '';
+  return `${prefix}${sep}${existingCodes.join(', ')}${extraSuffix}${reasonPart}`;
+}
+
+async function applySuppressLineEdit(doc, targetLine, code) {
+  const lineIdx = Math.max(0, Math.min(targetLine, doc.lineCount - 1));
+  const wsEdit = new vscode.WorkspaceEdit();
+  if (code && lineIdx > 0) {
+    const prevText = doc.lineAt(lineIdx - 1).text;
+    const updated = appendCodeToDirectiveLine(prevText, 'disable-next-line', code);
+    if (updated !== null) {
+      wsEdit.replace(
+        doc.uri,
+        new vscode.Range(lineIdx - 1, 0, lineIdx - 1, prevText.length),
+        updated
+      );
+      await vscode.workspace.applyEdit(wsEdit);
+      return;
+    }
+  }
+  const lineText = doc.lineAt(lineIdx).text;
+  const indentMatch = /^[ \t]*/.exec(lineText);
+  const indent = indentMatch ? indentMatch[0] : '';
+  const directive = code
+    ? `${indent}// sqf-disable-next-line ${code.toUpperCase()}\n`
+    : `${indent}// sqf-disable-next-line\n`;
+  wsEdit.insert(doc.uri, new vscode.Position(lineIdx, 0), directive);
+  await vscode.workspace.applyEdit(wsEdit);
+}
+
+async function applySuppressFileEdit(doc, code) {
+  const wsEdit = new vscode.WorkspaceEdit();
+  if (code) {
+    const scanMax = Math.min(doc.lineCount, 10);
+    for (let i = 0; i < scanMax; i++) {
+      const row = doc.lineAt(i).text;
+      const updated = appendCodeToDirectiveLine(row, 'disable-file', code);
+      if (updated !== null) {
+        wsEdit.replace(doc.uri, new vscode.Range(i, 0, i, row.length), updated);
+        await vscode.workspace.applyEdit(wsEdit);
+        return;
+      }
+    }
+  }
+  const directive = code ? `// sqf-disable-file ${code.toUpperCase()}\n` : '// sqf-disable-file\n';
+  wsEdit.insert(doc.uri, new vscode.Position(0, 0), directive);
+  await vscode.workspace.applyEdit(wsEdit);
+}
+
+async function addToListSetting(key, value, caseInsensitive = true) {
+  const cfg = vscode.workspace.getConfiguration('sqfLinter');
+  const target =
+    vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
+      ? vscode.ConfigurationTarget.Workspace
+      : vscode.ConfigurationTarget.Global;
+  const current = cfg.get(key, []);
+  const list = Array.isArray(current) ? [...current] : [];
+  const exists = list.some((item) =>
+    caseInsensitive
+      ? String(item).toLowerCase() === String(value).toLowerCase()
+      : String(item) === String(value)
+  );
+  if (!exists) {
+    list.push(value);
+    await cfg.update(key, list, target);
+  }
+  return !exists;
 }
 
 function toLspCompletionKind(kind) {
@@ -433,6 +532,142 @@ async function activate(context) {
       await vscode.workspace.applyEdit(wsEdit);
       vscode.window.showInformationMessage(`SQF Linter: Fixed casing for ${edits.length} command(s).`);
     }),
+    vscode.commands.registerCommand('sqfLinter.addIgnoredGlobal', async (globalName) => {
+      if (!globalName || typeof globalName !== 'string') return;
+      const added = await addToListSetting('ignoredGlobals', globalName, true);
+      if (added) {
+        vscode.window.showInformationMessage(`SQF Linter: Added '${globalName}' to sqfLinter.ignoredGlobals.`);
+      } else {
+        vscode.window.showInformationMessage(`SQF Linter: '${globalName}' is already in sqfLinter.ignoredGlobals.`);
+      }
+    }),
+    vscode.commands.registerCommand('sqfLinter.disableRule', async (ruleCode) => {
+      if (!ruleCode || typeof ruleCode !== 'string') return;
+      const codeUp = ruleCode.toUpperCase();
+      const added = await addToListSetting('disabledRules', codeUp, true);
+      if (added) {
+        vscode.window.showInformationMessage(`SQF Linter: Disabled rule ${codeUp} in sqfLinter.disabledRules.`);
+      } else {
+        vscode.window.showInformationMessage(`SQF Linter: Rule ${codeUp} is already in sqfLinter.disabledRules.`);
+      }
+    }),
+    vscode.commands.registerCommand('sqfLinter.suppressDiagnostic', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== 'sqf') {
+        vscode.window.showInformationMessage('SQF Linter: Open an SQF file to suppress a warning or error.');
+        return;
+      }
+      const doc = editor.document;
+      flushPendingChange(doc);
+      const fileDiags = diagnostics.get(doc.uri) || [];
+      if (fileDiags.length === 0) {
+        vscode.window.showInformationMessage('SQF Linter: No warnings or errors to suppress in this file.');
+        return;
+      }
+
+      const sel = editor.selection;
+      const cursorLine = sel.active.line;
+      let matching = fileDiags.filter((d) => d.range.intersection(sel) !== undefined || d.range.contains(sel.active));
+      if (matching.length === 0) {
+        matching = fileDiags.filter((d) => d.range.start.line <= cursorLine && d.range.end.line >= cursorLine);
+      }
+      const usedFileFallback = matching.length === 0;
+      if (usedFileFallback) {
+        matching = Array.from(fileDiags);
+      }
+
+      let chosenDiag = matching[0];
+      if (matching.length > 1 || usedFileFallback) {
+        const diagItems = matching.map((d) => {
+          const code = String(d.code || '').toUpperCase();
+          const sev = d.severity === vscode.DiagnosticSeverity.Error ? 'Error'
+            : d.severity === vscode.DiagnosticSeverity.Warning ? 'Warning'
+            : d.severity === vscode.DiagnosticSeverity.Information ? 'Info' : 'Hint';
+          return {
+            label: `[${code}] Line ${d.range.start.line + 1} (${sev})`,
+            description: d.message,
+            diag: d,
+          };
+        });
+        if (!usedFileFallback) {
+          diagItems.push({
+            label: `Suppress all diagnostics on line ${cursorLine + 1}`,
+            description: '// sqf-disable-next-line',
+            diag: null,
+            suppressAllLine: cursorLine,
+          });
+        }
+        const picked = await vscode.window.showQuickPick(diagItems, {
+          placeHolder: usedFileFallback
+            ? 'No diagnostic on current line — pick a warning/error in this file to suppress'
+            : `Select the warning/error on line ${cursorLine + 1} to suppress`,
+        });
+        if (!picked) return;
+        if (picked.diag === null) {
+          await applySuppressLineEdit(doc, picked.suppressAllLine, null);
+          return;
+        }
+        chosenDiag = picked.diag;
+      }
+
+      const code = String(chosenDiag.code || '').toUpperCase();
+      const targetLine = chosenDiag.range.start.line;
+      const actionItems = [
+        {
+          label: `Suppress ${code} on line ${targetLine + 1}`,
+          description: `Insert // sqf-disable-next-line ${code}`,
+          action: 'line',
+        },
+        {
+          label: `Suppress ${code} in this file`,
+          description: `Insert // sqf-disable-file ${code}`,
+          action: 'file',
+        },
+      ];
+
+      let unknownGlobalName = null;
+      if (code === 'LNT004') {
+        const gm = /Unknown global identifier or function '([^']+)'/.exec(chosenDiag.message || '');
+        if (gm) {
+          unknownGlobalName = gm[1];
+          actionItems.splice(1, 0, {
+            label: `Ignore global '${unknownGlobalName}' in workspace settings`,
+            description: 'Add to sqfLinter.ignoredGlobals',
+            action: 'global',
+          });
+        }
+      }
+
+      actionItems.push(
+        {
+          label: `Disable rule ${code} in workspace settings`,
+          description: 'Add to sqfLinter.disabledRules',
+          action: 'rule',
+        },
+        {
+          label: `Suppress all warnings/errors on line ${targetLine + 1}`,
+          description: 'Insert // sqf-disable-next-line',
+          action: 'lineAll',
+        }
+      );
+
+      const pickedAction = await vscode.window.showQuickPick(actionItems, {
+        placeHolder: `[${code}] ${chosenDiag.message}`,
+      });
+      if (!pickedAction) return;
+
+      if (pickedAction.action === 'line') {
+        await applySuppressLineEdit(doc, targetLine, code);
+      } else if (pickedAction.action === 'lineAll') {
+        await applySuppressLineEdit(doc, targetLine, null);
+      } else if (pickedAction.action === 'file') {
+        await applySuppressFileEdit(doc, code);
+      } else if (pickedAction.action === 'global' && unknownGlobalName) {
+        await vscode.commands.executeCommand('sqfLinter.addIgnoredGlobal', unknownGlobalName);
+      } else if (pickedAction.action === 'rule') {
+        await vscode.commands.executeCommand('sqfLinter.disableRule', code);
+      }
+    }),
     vscode.languages.registerCodeActionsProvider(
       'sqf',
       {
@@ -470,6 +705,13 @@ async function activate(context) {
                 }
               }
               action.edit = wsEdit;
+            }
+            if (item.command && item.command.command) {
+              action.command = {
+                command: item.command.command,
+                title: item.command.title || item.title,
+                arguments: item.command.arguments || [],
+              };
             }
             return action;
           });

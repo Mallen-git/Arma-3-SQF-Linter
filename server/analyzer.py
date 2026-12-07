@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -112,6 +113,196 @@ class AnalyzerOptions:
     type_check_severity: str = "warning"      # "error" | "warning" | "info" | "off"
     check_unused_locals: bool = False
     ignored_globals: set[str] = field(default_factory=set)
+    disabled_rules: set[str] = field(default_factory=set)
+
+
+_RE_SUPPRESS_DIRECTIVE = re.compile(
+    r"//\s*sqf-(disable-next-line|disable-line|disable-file|disable|enable)\b(?:\s*:?\s*([^\r\n]*))?",
+    re.IGNORECASE,
+)
+_RE_IGNORE_PRIVATE_WARNING = re.compile(
+    r"//\s*IGNORE_PRIVATE_WARNING\s*\[([^\]]*)\]",
+    re.IGNORECASE,
+)
+_RE_QUOTED_LOCAL = re.compile(r'''["'](_[A-Za-z0-9_]+)["']''')
+_RE_DIAG_CODE = re.compile(r"^[A-Za-z]{2,4}\d{3}$")
+
+
+def _find_line_comment_outside_strings(line: str, in_block_comment: bool) -> tuple[str | None, bool]:
+    """Return (comment_text_starting_with_slashes_or_None, next_in_block_comment)."""
+    in_dq = False
+    in_sq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block_comment:
+            close_c = line.find("*/", i)
+            if close_c == -1:
+                return None, True
+            in_block_comment = False
+            i = close_c + 2
+            continue
+        c = line[i]
+        if in_dq:
+            if c == '"':
+                if i + 1 < n and line[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            if c == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if c == '"':
+            in_dq = True
+            i += 1
+        elif c == "'":
+            in_sq = True
+            i += 1
+        elif c == "/" and i + 1 < n and line[i + 1] == "/":
+            return line[i:], False
+        elif c == "/" and i + 1 < n and line[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+        else:
+            i += 1
+    return None, False
+
+
+def _parse_suppression_codes(raw_tail: str | None) -> set[str] | None:
+    """Parse diagnostic codes from a directive tail; returns None when suppressing all codes."""
+    if not raw_tail:
+        return None
+    head = raw_tail.split("--", 1)[0].strip()
+    if not head:
+        return None
+    codes: set[str] = set()
+    for tok in re.split(r"[\s,]+", head):
+        if not tok:
+            continue
+        if _RE_DIAG_CODE.match(tok):
+            codes.add(tok.upper())
+        else:
+            break
+    return codes if codes else None
+
+
+class _SuppressionMap:
+    """Tracks per-line, next-line, block, and file-wide `// sqf-disable-*` comment suppressions."""
+
+    def __init__(self) -> None:
+        self.file_all: bool = False
+        self.file_codes: set[str] = set()
+        self.line_all: set[int] = set()
+        self.line_codes: dict[int, set[str]] = {}
+
+    def is_suppressed(self, line: int, code: str) -> bool:
+        if self.file_all or line in self.line_all:
+            return True
+        code_up = code.upper()
+        if code_up in self.file_codes:
+            return True
+        return code_up in self.line_codes.get(line, ())
+
+
+def parse_inline_suppressions(text: str) -> _SuppressionMap:
+    """Parse `// sqf-disable-next-line`, `// sqf-disable-line`, `// sqf-disable-file`,
+    `// sqf-disable`, and `// sqf-enable` directives from raw SQF text.
+    """
+    smap = _SuppressionMap()
+    raw_lines = text.splitlines()
+    n_lines = len(raw_lines)
+
+    # First pass: extract directive (action, codes, is_comment_only) per line
+    line_directives: list[tuple[str, set[str] | None, bool] | None] = [None] * n_lines
+    in_block = False
+    for idx, raw_line in enumerate(raw_lines):
+        comment, in_block = _find_line_comment_outside_strings(raw_line, in_block)
+        if comment is None:
+            continue
+        m = _RE_SUPPRESS_DIRECTIVE.search(comment)
+        if not m:
+            continue
+        action = m.group(1).lower()
+        codes = _parse_suppression_codes(m.group(2))
+        prefix_before_comment = raw_line[: len(raw_line) - len(comment)].strip()
+        line_directives[idx] = (action, codes, prefix_before_comment == "")
+
+    active_all = False
+    active_codes: set[str] = set()
+
+    for idx, entry in enumerate(line_directives):
+        if active_all:
+            smap.line_all.add(idx)
+        elif active_codes:
+            smap.line_codes.setdefault(idx, set()).update(active_codes)
+
+        if entry is None:
+            continue
+        action, codes, _ = entry
+
+        if action == "disable-file":
+            if codes is None:
+                smap.file_all = True
+            else:
+                smap.file_codes.update(codes)
+        elif action == "disable-line":
+            if codes is None:
+                smap.line_all.add(idx)
+            else:
+                smap.line_codes.setdefault(idx, set()).update(codes)
+        elif action == "disable-next-line":
+            target = idx + 1
+            while (
+                target < n_lines
+                and line_directives[target] is not None
+                and line_directives[target][0] == "disable-next-line"
+                and line_directives[target][2]
+            ):
+                target += 1
+            if target < n_lines:
+                if codes is None:
+                    smap.line_all.add(target)
+                else:
+                    smap.line_codes.setdefault(target, set()).update(codes)
+        elif action == "disable":
+            if codes is None:
+                active_all = True
+                smap.line_all.add(idx)
+            else:
+                active_codes.update(codes)
+                smap.line_codes.setdefault(idx, set()).update(codes)
+        elif action == "enable":
+            if codes is None:
+                active_all = False
+                active_codes.clear()
+            else:
+                active_codes.difference_update(codes)
+
+    return smap
+
+
+def parse_ignore_private_warnings(text: str) -> list[tuple[int, list[str]]]:
+    """Parse CBA/ACE `//IGNORE_PRIVATE_WARNING ["_var1", ...]` comments by 0-based line."""
+    results: list[tuple[int, list[str]]] = []
+    in_block = False
+    for idx, raw_line in enumerate(text.splitlines()):
+        comment, in_block = _find_line_comment_outside_strings(raw_line, in_block)
+        if comment is None:
+            continue
+        m = _RE_IGNORE_PRIVATE_WARNING.search(comment)
+        if not m:
+            continue
+        names = _RE_QUOTED_LOCAL.findall(m.group(1))
+        if names:
+            results.append((idx, names))
+    return results
 
 
 @dataclass
@@ -123,20 +314,78 @@ class AnalysisResult:
     macros: dict[str, MacroDef]
     var_refs: list[LocalVarRef] = field(default_factory=list)
     global_defs: dict[str, list[GlobalVarDef]] = field(default_factory=dict)
+    sync_call_sites: dict[str, list[dict[str, frozenset[str]]]] = field(default_factory=dict)
 
 
 class _Scope:
     def __init__(self, parent: _Scope | None = None, isolated: bool = False) -> None:
         self.parent = parent
-        self.isolated = isolated  # e.g. `spawn { ... }` does not inherit outer locals
+        self.isolated = isolated  # e.g. `spawn { ... }` or `privateAll` does not inherit outer locals
         self.vars: dict[str, LocalVarDef] = {}
         self.types: dict[str, frozenset[str]] = {}
         self.used: set[str] = set()
+        self.code_blocks: dict[str, list[BlockNode]] = {}
 
     def declare(self, var_def: LocalVarDef) -> None:
         low = var_def.name.lower()
         self.vars[low] = var_def
         self.types[low] = var_def.inferred_type
+
+    def isolate_here(self, line: int, col: int) -> None:
+        """Apply `privateAll`: disable implicit inheritance of parent local variables."""
+        self.isolated = True
+        for mv in MAGIC_LOCAL_VARS:
+            if mv not in self.vars:
+                self.declare(
+                    LocalVarDef(
+                        mv, line, col, line, col, "implicit",
+                        inferred_type=MAGIC_LOCAL_TYPES.get(mv, TYPE_ANY),
+                    )
+                )
+
+    def set_code_block(self, name: str, blocks: list[BlockNode]) -> None:
+        low = name.lower()
+        cur: _Scope | None = self
+        while cur is not None:
+            if low in cur.vars:
+                if cur is not self and blocks:
+                    existing = cur.code_blocks.setdefault(low, [])
+                    for b in blocks:
+                        if b not in existing:
+                            existing.append(b)
+                else:
+                    cur.code_blocks[low] = list(blocks)
+                return
+            if cur.isolated:
+                break
+            cur = cur.parent
+        self.code_blocks[low] = list(blocks)
+
+    def get_code_block(self, name: str) -> list[BlockNode]:
+        low = name.lower()
+        cur: _Scope | None = self
+        while cur is not None:
+            if low in cur.code_blocks:
+                return cur.code_blocks[low]
+            if low in cur.vars:
+                return []
+            if cur.isolated:
+                return []
+            cur = cur.parent
+        return []
+
+    def visible_locals(self) -> dict[str, frozenset[str]]:
+        """Snapshot all non-magic local variables visible from this scope and their current types."""
+        result: dict[str, frozenset[str]] = {}
+        cur: _Scope | None = self
+        while cur is not None:
+            for low in cur.vars:
+                if low not in result and low not in MAGIC_LOCAL_VARS:
+                    result[low] = self.get_type(low)
+            if cur.isolated:
+                break
+            cur = cur.parent
+        return result
 
     def lookup(self, name: str) -> tuple[LocalVarDef | None, bool]:
         """Return (definition, crossed_isolated_boundary)."""
@@ -268,7 +517,16 @@ class SQFAnalyzer:
             )
 
         # Semantic walk
-        root_scope = _Scope(parent=None, isolated=False)
+        caller_locals = self.config_registry.get_caller_locals_for_file(file_path)
+        if caller_locals:
+            caller_scope = _Scope(parent=None, isolated=False)
+            for vlow, vtype in caller_locals.items():
+                caller_scope.declare(
+                    LocalVarDef(vlow, 0, 0, 0, 0, kind="implicit", inferred_type=vtype)
+                )
+            root_scope = _Scope(parent=caller_scope, isolated=False)
+        else:
+            root_scope = _Scope(parent=None, isolated=False)
         for mv in MAGIC_LOCAL_VARS:
             root_scope.declare(
                 LocalVarDef(
@@ -289,6 +547,18 @@ class SQFAnalyzer:
         self._collect_file_globals(parse_res.ast, file_globals)
         self._ace_action_blocks = self._collect_ace_action_blocks(parse_res.ast)
         self._hmo_method_blocks = self._collect_hashmap_object_blocks(parse_res.ast)
+        (
+            self._sync_called_block_ids,
+            self._block_owner_global,
+        ) = self._collect_sync_code_blocks(parse_res.ast)
+        self._deferred_blocks: dict[int, tuple[BlockNode, _Scope]] = {}
+        self._file_global_code_blocks: dict[str, list[BlockNode]] = {}
+        self._visited_block_ids: set[int] = set()
+        self._active_called_blocks: set[int] = set()
+        self._called_block_memo: set[tuple[int, int, frozenset[tuple[str, frozenset[str]]]]] = set()
+        self._sync_call_sites: dict[str, list[dict[str, frozenset[str]]]] = {}
+        self._isnil_guarded_globals: set[str] = set()
+        self._ignore_private_warnings = parse_ignore_private_warnings(text)
         self._in_isnil_depth = 0
 
         self._visit_node(
@@ -301,14 +571,27 @@ class SQFAnalyzer:
             var_refs,
         )
 
-        # Deduplicate diagnostics by (line, col, code, message)
+        # Deduplicate diagnostics by (line, col, code, message) and apply suppressions
+        suppressions = parse_inline_suppressions(text)
+        disabled_rules = {r.upper() for r in opts.disabled_rules}
         seen: set[tuple[int, int, str, str]] = set()
         deduped: list[LintDiagnostic] = []
         for d in diagnostics:
+            if d.code.upper() in disabled_rules or suppressions.is_suppressed(d.line, d.code):
+                continue
             key = (d.line, d.col, d.code, d.message)
             if key not in seen:
                 seen.add(key)
                 deduped.append(d)
+
+        # Deduplicate var_refs (a deferred block may be visited across multiple call sites)
+        seen_refs: set[tuple[int, int, str, bool, bool]] = set()
+        deduped_refs: list[LocalVarRef] = []
+        for r in var_refs:
+            rkey = (r.line, r.col, r.name.lower(), r.is_definition, r.out_of_scope)
+            if rkey not in seen_refs:
+                seen_refs.add(rkey)
+                deduped_refs.append(r)
 
         return AnalysisResult(
             diagnostics=deduped,
@@ -316,9 +599,158 @@ class SQFAnalyzer:
             ast=parse_res.ast,
             local_defs=local_defs,
             macros=pp_res.macros,
-            var_refs=var_refs,
+            var_refs=deduped_refs,
             global_defs=self._global_defs,
+            sync_call_sites=self._sync_call_sites,
         )
+
+    @classmethod
+    def _extract_returned_blocks(cls, expr: Node) -> list[BlockNode]:
+        """Extract Code BlockNode(s) directly produced or returned by an expression."""
+        if isinstance(expr, BlockNode):
+            return [expr]
+        if isinstance(expr, BinaryNode) and expr.op.lower() == "call" and isinstance(expr.right, BlockNode):
+            return cls._extract_blocks_returned_from_body(expr.right)
+        if isinstance(expr, UnaryNode) and expr.op.lower() == "call" and isinstance(expr.operand, BlockNode):
+            return cls._extract_blocks_returned_from_body(expr.operand)
+        return []
+
+    @classmethod
+    def _extract_blocks_returned_from_body(cls, body: BlockNode) -> list[BlockNode]:
+        found: list[BlockNode] = []
+
+        def walk(n: Node) -> None:
+            if isinstance(n, BinaryNode):
+                if n.op.lower() == "exitwith" and isinstance(n.right, BlockNode):
+                    if n.right.statements and isinstance(n.right.statements[-1], BlockNode):
+                        found.append(n.right.statements[-1])
+                    return
+                walk(n.left)
+                walk(n.right)
+            elif isinstance(n, UnaryNode):
+                walk(n.operand)
+            elif isinstance(n, BlockNode):
+                for s in n.statements:
+                    walk(s)
+
+        for stmt in body.statements:
+            walk(stmt)
+        if body.statements and isinstance(body.statements[-1], BlockNode):
+            found.append(body.statements[-1])
+        return found
+
+    def _collect_sync_code_blocks(self, root: ProgramNode) -> tuple[set[int], dict[int, str]]:
+        """Identify BlockNodes bound to variables that are invoked synchronously (via call / lazy ops)."""
+        sync_local_vars: set[str] = set()
+        sync_global_vars: set[str] = set()
+        local_block_assigns: list[tuple[str, BlockNode]] = []
+        global_block_assigns: list[tuple[str, BlockNode]] = []
+        global_returned_blocks: list[tuple[str, BlockNode]] = []
+
+        def mark_ident(ident: IdentNode) -> None:
+            low = ident.name.lower()
+            if ident.is_local:
+                sync_local_vars.add(low)
+            elif self.wiki_db.get_command(low) is None:
+                sync_global_vars.add(low)
+
+        def walk(n: Node) -> None:
+            if isinstance(n, (ProgramNode, BlockNode)):
+                for s in n.statements:
+                    walk(s)
+            elif isinstance(n, ArrayNode):
+                for e in n.elements:
+                    walk(e)
+            elif isinstance(n, AssignNode):
+                if isinstance(n.value, BlockNode):
+                    if n.target.is_local:
+                        local_block_assigns.append((n.target.name.lower(), n.value))
+                    else:
+                        global_block_assigns.append((n.target.name.lower(), n.value))
+                if not n.target.is_local:
+                    for b in self._extract_returned_blocks(n.value):
+                        global_returned_blocks.append((n.target.name.lower(), b))
+                walk(n.value)
+            elif isinstance(n, UnaryNode):
+                op_low = n.op.lower()
+                if op_low in {"call", "while", "waituntil", "default", "try", "collect3denhistory", "ignore3denhistory"}:
+                    if isinstance(n.operand, IdentNode):
+                        mark_ident(n.operand)
+                    elif op_low == "waituntil" and isinstance(n.operand, ArrayNode):
+                        for el in n.operand.elements:
+                            if isinstance(el, IdentNode):
+                                mark_ident(el)
+                walk(n.operand)
+            elif isinstance(n, BinaryNode):
+                op_low = n.op.lower()
+                if op_low in {"call", "exitwith", "catch", ":", "select", "apply", "findif", "try", "collect3denhistory"}:
+                    if isinstance(n.right, IdentNode):
+                        mark_ident(n.right)
+                elif op_low == "then":
+                    if isinstance(n.right, IdentNode):
+                        mark_ident(n.right)
+                    elif isinstance(n.right, ArrayNode):
+                        for el in n.right.elements:
+                            if isinstance(el, IdentNode):
+                                mark_ident(el)
+                elif op_low in {"else", "&&", "||", "and", "or"}:
+                    if isinstance(n.left, IdentNode):
+                        mark_ident(n.left)
+                    if isinstance(n.right, IdentNode):
+                        mark_ident(n.right)
+                elif op_low in {
+                    "foreach", "foreachreversed", "foreachmember",
+                    "foreachmemberagent", "foreachmemberteam", "count",
+                }:
+                    if isinstance(n.left, IdentNode):
+                        mark_ident(n.left)
+                elif op_low == "getordefaultcall":
+                    if isinstance(n.right, ArrayNode) and len(n.right.elements) >= 2:
+                        if isinstance(n.right.elements[1], IdentNode):
+                            mark_ident(n.right.elements[1])
+                walk(n.left)
+                walk(n.right)
+
+        walk(root)
+
+        sync_block_ids: set[int] = set()
+        for vlow, blk in local_block_assigns:
+            if vlow in sync_local_vars:
+                sync_block_ids.add(id(blk))
+        for glow, blk in global_block_assigns:
+            if glow in sync_global_vars:
+                sync_block_ids.add(id(blk))
+
+        block_owner_global: dict[int, str] = {}
+        for glow, blk in global_returned_blocks:
+            block_owner_global[id(blk)] = glow
+
+        return sync_block_ids, block_owner_global
+
+    @classmethod
+    def _extract_non_nil_globals(cls, cond: Node) -> set[str]:
+        """Extract global variable names guarded by `!isNil "varName"` in a condition."""
+        if isinstance(cond, BlockNode):
+            if len(cond.statements) == 1:
+                return cls._extract_non_nil_globals(cond.statements[0])
+            return set()
+        if isinstance(cond, UnaryNode):
+            op_low = cond.op.lower()
+            if op_low in {"!", "not"}:
+                inner = cond.operand
+                if (
+                    isinstance(inner, UnaryNode)
+                    and inner.op.lower() == "isnil"
+                    and isinstance(inner.operand, LiteralNode)
+                    and inner.operand.kind == "STRING"
+                ):
+                    vname = cls._unquote(inner.operand.value)
+                    if vname and not vname.startswith("_"):
+                        return {vname.lower()}
+            return set()
+        if isinstance(cond, BinaryNode) and cond.op.lower() in {"&&", "and"}:
+            return cls._extract_non_nil_globals(cond.left) | cls._extract_non_nil_globals(cond.right)
+        return set()
 
     def _collect_ace_action_blocks(self, root: ProgramNode) -> set[int]:
         """Identify inline or variable-bound code blocks passed to ACE interact_menu actions."""
@@ -507,6 +939,13 @@ class SQFAnalyzer:
             last_t = TYPE_ANY
             for stmt in node.statements:
                 last_t = self._visit_node(stmt, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+            # Analyze any deferred code blocks that were never reached at a call site
+            for bid, (blk, def_scope) in list(self._deferred_blocks.items()):
+                if bid not in self._visited_block_ids:
+                    self._visited_block_ids.add(bid)
+                    self._visit_block_with_env(
+                        blk, def_scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=True
+                    )
             self._check_unused_in_scope(scope, opts, diagnostics)
             return last_t
 
@@ -533,8 +972,14 @@ class SQFAnalyzer:
             return TYPE_ANY
 
         if isinstance(node, AssignNode):
-            val_type = self._visit_node(node.value, scope, opts, diagnostics, local_defs, file_globals, var_refs)
             target = node.target
+            if isinstance(node.value, BlockNode) and id(node.value) in self._sync_called_block_ids:
+                # Defer visiting synchronously-called code blocks until their call site(s)
+                # so they inherit the caller's dynamic local variable scope (SQF `call` semantics).
+                self._deferred_blocks[id(node.value)] = (node.value, scope)
+                val_type: frozenset[str] = frozenset({"Code"})
+            else:
+                val_type = self._visit_node(node.value, scope, opts, diagnostics, local_defs, file_globals, var_refs)
             if target.is_local:
                 if node.is_private:
                     vdef = LocalVarDef(
@@ -542,6 +987,10 @@ class SQFAnalyzer:
                         "private", inferred_type=val_type,
                     )
                     self._record_def(scope, vdef, local_defs)
+                    if isinstance(node.value, BlockNode):
+                        scope.code_blocks[target.name.lower()] = [node.value]
+                    else:
+                        scope.code_blocks[target.name.lower()] = []
                     var_refs.append(
                         LocalVarRef(
                             target.name, target.line, target.col, target.end_line, target.end_col,
@@ -565,6 +1014,10 @@ class SQFAnalyzer:
                             "assign", inferred_type=val_type,
                         )
                         self._record_def(scope, vdef, local_defs)
+                        if isinstance(node.value, BlockNode):
+                            scope.code_blocks[target.name.lower()] = [node.value]
+                        else:
+                            scope.code_blocks[target.name.lower()] = []
                         var_refs.append(
                             LocalVarRef(
                                 target.name, target.line, target.col, target.end_line, target.end_col,
@@ -573,6 +1026,10 @@ class SQFAnalyzer:
                         )
                     else:
                         scope.set_type(target.name, val_type, widen=True)
+                        if isinstance(node.value, BlockNode):
+                            scope.set_code_block(target.name, [node.value])
+                        else:
+                            scope.set_code_block(target.name, [])
                         var_refs.append(
                             LocalVarRef(
                                 target.name, target.line, target.col, target.end_line, target.end_col,
@@ -580,6 +1037,12 @@ class SQFAnalyzer:
                             )
                         )
             else:
+                if isinstance(node.value, BlockNode):
+                    self._file_global_code_blocks[target.name.lower()] = [node.value]
+                else:
+                    ret_blks = self._extract_returned_blocks(node.value)
+                    if ret_blks:
+                        self._file_global_code_blocks[target.name.lower()] = ret_blks
                 if self.wiki_db.get_command(target.name.lower()) is None:
                     is_nil_val = (
                         isinstance(node.value, IdentNode)
@@ -602,6 +1065,8 @@ class SQFAnalyzer:
             return TYPE_ANY
 
         if isinstance(node, IdentNode):
+            if not node.is_local and node.name.lower() == "privateall":
+                scope.isolate_here(node.line, node.col)
             return self._check_ident(node, scope, opts, diagnostics, file_globals, var_refs)
 
         if isinstance(node, UnaryNode):
@@ -638,6 +1103,10 @@ class SQFAnalyzer:
                         )
                     else:
                         self._visit_node(el, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                        if isinstance(el, IdentNode):
+                            self._invoke_sync_ident(
+                                el, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                            )
                 return self._check_unary_types(node, frozenset({"Array"}), scope, opts, diagnostics)
 
             if op_low in {"while", "try", "waituntil", "default", "isnil", "collect3denhistory", "ignore3denhistory"} and isinstance(node.operand, BlockNode):
@@ -669,6 +1138,15 @@ class SQFAnalyzer:
                     )
 
             opnd_type = self._visit_node(node.operand, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+            if isinstance(node.operand, IdentNode):
+                if op_low in {"call", "while", "waituntil", "default", "try", "collect3denhistory", "ignore3denhistory"}:
+                    self._invoke_sync_ident(
+                        node.operand, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                    )
+                elif op_low == "spawn":
+                    self._invoke_isolated_ident(
+                        node.operand, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                    )
             return self._check_unary_types(node, opnd_type, scope, opts, diagnostics)
 
         if isinstance(node, BinaryNode):
@@ -705,33 +1183,57 @@ class SQFAnalyzer:
                 self._handle_params_array(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
                 return frozenset({"Boolean"})
 
-            # Handle `spawn` binary form: `[args] spawn { ... }`
-            if op_low == "spawn" and isinstance(node.right, BlockNode):
-                self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
-                self._visit_block_with_env(
-                    node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=True
-                )
-                return frozenset({"ScriptHandle"})
+            # Handle `spawn` binary form: `[args] spawn { ... }` or `[args] spawn _fn`
+            if op_low == "spawn":
+                left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                if isinstance(node.right, BlockNode):
+                    self._visit_block_with_env(
+                        node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=True
+                    )
+                    return frozenset({"ScriptHandle"})
+                right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                if isinstance(node.right, IdentNode):
+                    self._invoke_isolated_ident(
+                        node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                    )
+                return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
             # Handle `if (cond) then { ... }` and `if (cond) then [{ ... }, { ... }]`
             if op_low == "then":
                 left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
-                if isinstance(node.right, BlockNode):
-                    self._visit_block_with_env(
-                        node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
-                    )
-                    right_t = frozenset({"Code"})
-                elif isinstance(node.right, ArrayNode):
-                    for el in node.right.elements:
-                        if isinstance(el, BlockNode):
-                            self._visit_block_with_env(
-                                el, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
+                guarded: set[str] = set()
+                if isinstance(node.left, UnaryNode) and node.left.op.lower() == "if":
+                    guarded = self._extract_non_nil_globals(node.left.operand) - self._isnil_guarded_globals
+                self._isnil_guarded_globals.update(guarded)
+                try:
+                    if isinstance(node.right, BlockNode):
+                        self._visit_block_with_env(
+                            node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
+                        )
+                        right_t = frozenset({"Code"})
+                    elif isinstance(node.right, ArrayNode):
+                        for idx, el in enumerate(node.right.elements):
+                            if idx > 0 and guarded:
+                                self._isnil_guarded_globals.difference_update(guarded)
+                            if isinstance(el, BlockNode):
+                                self._visit_block_with_env(
+                                    el, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
+                                )
+                            else:
+                                self._visit_node(el, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                                if isinstance(el, IdentNode):
+                                    self._invoke_sync_ident(
+                                        el, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                                    )
+                        right_t = frozenset({"Array"})
+                    else:
+                        right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                        if isinstance(node.right, IdentNode):
+                            self._invoke_sync_ident(
+                                node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs
                             )
-                        else:
-                            self._visit_node(el, scope, opts, diagnostics, local_defs, file_globals, var_refs)
-                    right_t = frozenset({"Array"})
-                else:
-                    right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                finally:
+                    self._isnil_guarded_globals.difference_update(guarded)
                 return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
             # Inline control-flow / lazy boolean ops where both sides may be inline blocks
@@ -743,13 +1245,28 @@ class SQFAnalyzer:
                     left_t = frozenset({"Code"})
                 else:
                     left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
-                if isinstance(node.right, BlockNode):
-                    self._visit_block_with_env(
-                        node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
-                    )
-                    right_t = frozenset({"Code"})
-                else:
-                    right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                    if isinstance(node.left, IdentNode):
+                        self._invoke_sync_ident(
+                            node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                        )
+                guarded_and: set[str] = set()
+                if op_low in {"&&", "and"}:
+                    guarded_and = self._extract_non_nil_globals(node.left) - self._isnil_guarded_globals
+                    self._isnil_guarded_globals.update(guarded_and)
+                try:
+                    if isinstance(node.right, BlockNode):
+                        self._visit_block_with_env(
+                            node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
+                        )
+                        right_t = frozenset({"Code"})
+                    else:
+                        right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                        if isinstance(node.right, IdentNode):
+                            self._invoke_sync_ident(
+                                node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                            )
+                finally:
+                    self._isnil_guarded_globals.difference_update(guarded_and)
                 return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
             # Inline commands where right operand is a synchronous inline block
@@ -790,6 +1307,10 @@ class SQFAnalyzer:
                     right_t = frozenset({"Code"})
                 else:
                     right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                    if isinstance(node.right, IdentNode):
+                        self._invoke_sync_ident(
+                            node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                        )
                 return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
             # Inline commands where left operand is a synchronous inline block
@@ -804,6 +1325,10 @@ class SQFAnalyzer:
                     left_t = frozenset({"Code"})
                 else:
                     left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                    if isinstance(node.left, IdentNode):
+                        self._invoke_sync_ident(
+                            node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                        )
                 right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
                 return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
@@ -819,6 +1344,10 @@ class SQFAnalyzer:
                         )
                     else:
                         self._visit_node(code_arg, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                        if isinstance(code_arg, IdentNode):
+                            self._invoke_sync_ident(
+                                code_arg, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                            )
                     for extra in node.right.elements[2:]:
                         self._visit_node(extra, scope, opts, diagnostics, local_defs, file_globals, var_refs)
                     right_t = frozenset({"Array"})
@@ -838,6 +1367,10 @@ class SQFAnalyzer:
                         )
                     else:
                         self._visit_node(code_arg, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                        if isinstance(code_arg, IdentNode):
+                            self._invoke_isolated_ident(
+                                code_arg, scope, opts, diagnostics, local_defs, file_globals, var_refs
+                            )
                     for extra in node.right.elements[2:]:
                         self._visit_node(extra, scope, opts, diagnostics, local_defs, file_globals, var_refs)
                     right_t = frozenset({"Array"})
@@ -888,6 +1421,73 @@ class SQFAnalyzer:
 
         return TYPE_ANY
 
+    def _invoke_sync_ident(
+        self,
+        ident: IdentNode,
+        scope: _Scope,
+        opts: AnalyzerOptions,
+        diagnostics: list[LintDiagnostic],
+        local_defs: dict[str, list[LocalVarDef]],
+        file_globals: set[str],
+        var_refs: list[LocalVarRef],
+    ) -> None:
+        """Analyze synchronously invoked code variable (e.g. `call _fn`, `|| GVAR(code)`) with caller scope."""
+        low = ident.name.lower()
+        if ident.is_local:
+            blocks = scope.get_code_block(ident.name)
+        else:
+            if self.wiki_db.get_command(low) is not None:
+                return
+            visible = scope.visible_locals()
+            self._sync_call_sites.setdefault(low, []).append(visible)
+            blocks = self._file_global_code_blocks.get(low, ())
+        if not blocks:
+            return
+        caller_sig = frozenset(scope.visible_locals().items())
+        for blk in blocks:
+            bid = id(blk)
+            if bid in self._active_called_blocks:
+                continue
+            memo_key = (bid, id(scope), caller_sig)
+            if memo_key in self._called_block_memo:
+                continue
+            self._called_block_memo.add(memo_key)
+            self._visited_block_ids.add(bid)
+            self._active_called_blocks.add(bid)
+            try:
+                self._visit_block_with_env(
+                    blk, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
+                )
+            finally:
+                self._active_called_blocks.discard(bid)
+
+    def _invoke_isolated_ident(
+        self,
+        ident: IdentNode,
+        scope: _Scope,
+        opts: AnalyzerOptions,
+        diagnostics: list[LintDiagnostic],
+        local_defs: dict[str, list[LocalVarDef]],
+        file_globals: set[str],
+        var_refs: list[LocalVarRef],
+    ) -> None:
+        """Analyze async/isolated invoked code variable (e.g. `spawn _fn`, `addEventHandler`)."""
+        if not ident.is_local:
+            return
+        blocks = scope.get_code_block(ident.name)
+        for blk in blocks:
+            bid = id(blk)
+            if bid in self._active_called_blocks:
+                continue
+            self._visited_block_ids.add(bid)
+            self._active_called_blocks.add(bid)
+            try:
+                self._visit_block_with_env(
+                    blk, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=True
+                )
+            finally:
+                self._active_called_blocks.discard(bid)
+
     def _visit_block_with_env(
         self,
         block: BlockNode,
@@ -899,8 +1499,29 @@ class SQFAnalyzer:
         var_refs: list[LocalVarRef],
         isolated: bool,
     ) -> None:
-        child = _Scope(parent=parent_scope, isolated=isolated)
-        if isolated:
+        owner_global = getattr(self, "_block_owner_global", {}).get(id(block))
+        effective_parent = parent_scope
+        effective_isolated = isolated
+        if isolated and owner_global:
+            ext_caller_locals = self.config_registry.get_sync_call_locals(owner_global)
+            if ext_caller_locals:
+                ext_scope = _Scope(parent=parent_scope, isolated=True)
+                for mv in MAGIC_LOCAL_VARS:
+                    ext_scope.declare(
+                        LocalVarDef(
+                            mv, block.line, block.col, block.line, block.col,
+                            "implicit", inferred_type=MAGIC_LOCAL_TYPES.get(mv, TYPE_ANY),
+                        )
+                    )
+                for vlow, vtype in ext_caller_locals.items():
+                    ext_scope.declare(
+                        LocalVarDef(vlow, block.line, block.col, block.line, block.col, "implicit", inferred_type=vtype)
+                    )
+                effective_parent = ext_scope
+                effective_isolated = False
+
+        child = _Scope(parent=effective_parent, isolated=effective_isolated)
+        if effective_isolated:
             for mv in MAGIC_LOCAL_VARS:
                 child.declare(
                     LocalVarDef(
@@ -924,6 +1545,12 @@ class SQFAnalyzer:
                     "implicit", inferred_type=frozenset({"HashMap"}),
                 )
             )
+        for ipw_line, ipw_names in getattr(self, "_ignore_private_warnings", ()):
+            if block.line <= ipw_line <= block.end_line:
+                for vname in ipw_names:
+                    child.declare(
+                        LocalVarDef(vname, ipw_line, 0, ipw_line, 0, "implicit", inferred_type=TYPE_ANY)
+                    )
         for stmt in block.statements:
             self._visit_node(stmt, child, opts, diagnostics, local_defs, file_globals, var_refs)
         self._check_unused_in_scope(child, opts, diagnostics)
@@ -1204,7 +1831,7 @@ class SQFAnalyzer:
             return self._get_global_type(low)
         if self.config_registry.is_workspace_global(low):
             return self._get_global_type(low)
-        if low in opts.ignored_globals:
+        if low in opts.ignored_globals or low in getattr(self, "_isnil_guarded_globals", ()):
             return TYPE_ANY
 
         if opts.unknown_global_severity != "off" and getattr(self, "_in_isnil_depth", 0) == 0:
@@ -1480,6 +2107,124 @@ class SQFAnalyzer:
                 diagnostics,
             )
 
+    def _check_cba_notify_line(
+        self,
+        elements: list[Node],
+        label: str,
+        scope: _Scope,
+        opts: AnalyzerOptions,
+        diagnostics: list[LintDiagnostic],
+    ) -> None:
+        """Validate a single CBA_fnc_notify line tuple: [text, size?, color?]."""
+        specs: tuple[tuple[str, set[str]], ...] = (
+            ("text", {"Number", "String"}),
+            ("size", {"Number"}),
+            ("color", {"Array"}),
+        )
+        for idx, el_node in enumerate(elements):
+            el_type = self._quick_node_type(el_node, scope)
+            if idx < len(specs):
+                field_name, allowed = specs[idx]
+                if "Anything" not in el_type and not _types_compatible(el_type, allowed):
+                    self._emit_type_error(
+                        el_node,
+                        f"Type mismatch for '{label}' {field_name} (argument {idx}): expected {_format_type_set(allowed)}, got {_format_type_set(el_type)}",
+                        opts,
+                        diagnostics,
+                    )
+                elif idx == 2 and isinstance(el_node, ArrayNode):
+                    for c_idx, c_node in enumerate(el_node.elements):
+                        c_type = self._quick_node_type(c_node, scope)
+                        if "Anything" not in c_type and not _types_compatible(c_type, ["Number"]):
+                            self._emit_type_error(
+                                c_node,
+                                f"Type mismatch for '{label}' color component {c_idx}: expected Number, got {_format_type_set(c_type)}",
+                                opts,
+                                diagnostics,
+                            )
+            else:
+                self._emit_type_error(
+                    el_node,
+                    f"Unexpected extra argument {idx} in '{label}' line (expected at most [text, size, color])",
+                    opts,
+                    diagnostics,
+                )
+
+    def _check_cba_notify(
+        self,
+        left_node: Node,
+        left_t: frozenset[str],
+        scope: _Scope,
+        opts: AnalyzerOptions,
+        diagnostics: list[LintDiagnostic],
+    ) -> None:
+        """Validate variadic CBA_fnc_notify calls:
+        - "text" / 123
+        - [text, size?, color?, skippable?]
+        - [[text, size?, color?], ..., skippable?]
+        """
+        top_allowed = {"Array", "Number", "String"}
+        if not _types_compatible(left_t, top_allowed):
+            self._emit_type_error(
+                left_node,
+                f"Type mismatch calling 'CBA_fnc_notify': expected {_format_type_set(top_allowed)}, got {_format_type_set(left_t)}",
+                opts,
+                diagnostics,
+            )
+            return
+
+        if not isinstance(left_node, ArrayNode) or not left_node.elements:
+            return
+
+        elems = list(left_node.elements)
+        first = elems[0]
+        first_t = self._quick_node_type(first, scope)
+
+        is_multiline = isinstance(first, ArrayNode) or (
+            "Anything" not in first_t
+            and _types_compatible(first_t, ["Array"])
+            and not _types_compatible(first_t, ["String", "Number"])
+        )
+
+        if is_multiline:
+            last_idx = len(elems) - 1
+            for idx, el_node in enumerate(elems):
+                el_type = self._quick_node_type(el_node, scope)
+                if isinstance(el_node, ArrayNode):
+                    self._check_cba_notify_line(
+                        el_node.elements, f"CBA_fnc_notify line {idx}", scope, opts, diagnostics
+                    )
+                elif idx == last_idx:
+                    allowed_last = {"Array", "Boolean", "Number", "String"}
+                    if "Anything" not in el_type and not _types_compatible(el_type, allowed_last):
+                        self._emit_type_error(
+                            el_node,
+                            f"Type mismatch for 'CBA_fnc_notify' argument {idx}: expected {_format_type_set(allowed_last)}, got {_format_type_set(el_type)}",
+                            opts,
+                            diagnostics,
+                        )
+                else:
+                    allowed_mid = {"Array", "Number", "String"}
+                    if "Anything" not in el_type and not _types_compatible(el_type, allowed_mid):
+                        self._emit_type_error(
+                            el_node,
+                            f"Type mismatch for 'CBA_fnc_notify' line {idx}: expected {_format_type_set(allowed_mid)}, got {_format_type_set(el_type)}",
+                            opts,
+                            diagnostics,
+                        )
+            return
+
+        line_elems = elems
+        if len(line_elems) >= 2:
+            last_t = self._quick_node_type(line_elems[-1], scope)
+            if (
+                "Anything" not in last_t
+                and _types_compatible(last_t, ["Boolean"])
+                and not _types_compatible(last_t, ["Number", "String", "Array"])
+            ):
+                line_elems = line_elems[:-1]
+        self._check_cba_notify_line(line_elems, "CBA_fnc_notify", scope, opts, diagnostics)
+
     def _check_binary_types(
         self,
         node: BinaryNode,
@@ -1494,6 +2239,9 @@ class SQFAnalyzer:
         # Check `[args] call fn` / `[args] spawn fn` against HEMTT wiki function signatures
         if op_low in {"call", "spawn"} and isinstance(node.right, IdentNode):
             fn = self.wiki_db.get_function(node.right.name)
+            if fn and fn.name.lower() == "cba_fnc_notify":
+                self._check_cba_notify(node.left, left_t, scope, opts, diagnostics)
+                return frozenset({"ScriptHandle"}) if op_low == "spawn" else frozenset({"Nothing"})
             if fn and fn.typed_signatures:
                 fn_sigs = list(fn.typed_signatures)
 

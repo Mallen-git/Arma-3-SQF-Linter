@@ -8,6 +8,10 @@ import ast
 import operator
 import os
 import re
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -63,16 +67,301 @@ _RE_INCLUDE = re.compile(r'^(?:"([^"]+)"|<([^>]+)>)\s*(?://.*)?$')
 _RE_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # Common CBA / ACE fallback macros used only if not already defined by an included header
-_CBA_FALLBACK_PREFIXES = {
-    "GVAR", "EGVAR", "QGVAR", "QEGVAR", "FUNC", "EFUNC", "QFUNC", "QEFUNC",
-    "LINKFUNC", "PREP", "PREPMAIN", "QUOTE", "DOUBLES", "TRIPLES", "ADDON",
-    "PREFIX", "COMPONENT", "ARR_2", "ARR_3", "ARR_4", "ARR_5", "ARR_6",
-    "ARR_7", "ARR_8", "PARAMS_1", "PARAMS_2", "PARAMS_3", "PARAMS_4",
-    "PARAMS_5", "PARAMS_6", "DEFAULT_PARAM", "TRACE_1", "TRACE_2", "TRACE_3",
-    "TRACE_4", "TRACE_5", "LOG", "WARNING", "ERROR", "INFO", "IS_ARRAY",
-    "IS_BOOL", "IS_CODE", "IS_CONFIG", "IS_NUMBER", "IS_OBJECT", "IS_SCALAR",
-    "IS_STRING", "IS_GROUP", "IS_SIDE",
+_CBA_FALLBACK_FUNC_MACROS = {
+    "GVAR", "EGVAR", "GVARMAIN", "QGVAR", "QEGVAR", "QGVARMAIN", "QQGVAR", "QQEGVAR",
+    "FUNC", "DFUNC", "EFUNC", "FUNCMAIN", "QFUNC", "QEFUNC", "QFUNCMAIN",
+    "LINKFUNC", "PREP", "PREPMAIN", "QUOTE", "DOUBLES", "TRIPLES",
+    "LSTRING", "ELSTRING", "CSTRING", "ECSTRING", "LLSTRING", "LELSTRING",
+    "PATHTOF", "PATHTOEF", "QPATHTOF", "QPATHTOEF",
+    "ARR_1", "ARR_2", "ARR_3", "ARR_4", "ARR_5", "ARR_6", "ARR_7", "ARR_8",
+    "PARAMS_1", "PARAMS_2", "PARAMS_3", "PARAMS_4", "PARAMS_5", "PARAMS_6",
+    "DEFAULT_PARAM", "TRACE_1", "TRACE_2", "TRACE_3", "TRACE_4", "TRACE_5",
+    "LOG", "WARNING", "ERROR", "INFO", "IS_ARRAY", "IS_BOOL", "IS_CODE",
+    "IS_CONFIG", "IS_NUMBER", "IS_OBJECT", "IS_SCALAR", "IS_STRING",
+    "IS_GROUP", "IS_SIDE",
 }
+_CBA_FALLBACK_OBJ_MACROS = {"ADDON", "MAIN_ADDON"}
+
+_SKIP_PREFIX_SCAN_DIRS = {".git", "node_modules", ".hemttout", "__pycache__", ".vscode"}
+
+
+def _strip_comments_from_directive(line: str) -> str:
+    """Strip // line comments and /* ... */ block comments from a directive outside strings."""
+    out: list[str] = []
+    in_dq = False
+    in_sq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if in_dq:
+            out.append(c)
+            if c == '"':
+                if i + 1 < n and line[i + 1] == '"':
+                    out.append(line[i + 1])
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+        elif in_sq:
+            out.append(c)
+            if c == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    out.append(line[i + 1])
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+        else:
+            if c == '"':
+                in_dq = True
+                out.append(c)
+                i += 1
+            elif c == "'":
+                in_sq = True
+                out.append(c)
+                i += 1
+            elif c == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            elif c == "/" and i + 1 < n and line[i + 1] == "*":
+                end = line.find("*/", i + 2)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + 2
+            else:
+                out.append(c)
+                i += 1
+    return "".join(out)
+
+
+def _find_file_case_insensitive(base_dir: Path, rel_parts: list[str]) -> Path | None:
+    """Resolve `rel_parts` under `base_dir`, falling back to case-insensitive lookup on POSIX."""
+    direct = base_dir.joinpath(*rel_parts) if rel_parts else base_dir
+    try:
+        if direct.is_file():
+            return direct.resolve()
+    except OSError:
+        pass
+    if not rel_parts:
+        return None
+    cur = base_dir
+    try:
+        if not cur.is_dir():
+            return None
+    except OSError:
+        return None
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        exact = cur / part
+        try:
+            if exact.exists():
+                cur = exact
+                continue
+        except OSError:
+            return None
+        low = part.lower()
+        matched: Path | None = None
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name.lower() == low:
+                        matched = Path(entry.path)
+                        break
+        except OSError:
+            return None
+        if matched is None:
+            return None
+        cur = matched
+    try:
+        if cur.is_file():
+            return cur.resolve()
+    except OSError:
+        pass
+    return None
+
+
+class IncludeResolver:
+    """Resolves Arma 3 / HEMTT / CBA `#include` paths using relative paths, `$PBOPREFIX$`,
+    `.hemtt/project.toml`, and workspace `include/` directories.
+    """
+
+    def __init__(self, workspace_roots: Iterable[Path] = ()) -> None:
+        self.workspace_roots: list[Path] = [Path(r) for r in workspace_roots]
+        self._prefix_map: list[tuple[str, Path]] = []
+        self._include_dirs: list[Path] = []
+        self._discovered_roots: set[Path] = set()
+        self._index_roots(self.workspace_roots)
+
+    def _index_roots(self, roots: Iterable[Path]) -> None:
+        expanded_roots: list[Path] = []
+        seen_raw: set[Path] = set()
+        for r in roots:
+            try:
+                rr = r.resolve()
+            except OSError:
+                rr = r
+            if rr not in seen_raw:
+                seen_raw.add(rr)
+                expanded_roots.append(rr)
+            # If the user opened an addon subfolder (e.g. mod/addons/cargo), also discover
+            # the enclosing mod root containing .hemtt/project.toml or addons/ + include/.
+            for idx, parent in enumerate(rr.parents):
+                if idx > 6:
+                    break
+                if (parent / ".hemtt" / "project.toml").is_file() or (
+                    (parent / "addons").is_dir() and (parent / "include").is_dir()
+                ):
+                    if parent not in seen_raw:
+                        seen_raw.add(parent)
+                        expanded_roots.append(parent)
+                    break
+
+        new_prefixes: list[tuple[str, Path]] = list(self._prefix_map)
+        seen_pairs: set[tuple[str, Path]] = set(new_prefixes)
+        for resolved_root in expanded_roots:
+            if resolved_root in self._discovered_roots or not resolved_root.is_dir():
+                continue
+            self._discovered_roots.add(resolved_root)
+
+            inc_dir = resolved_root / "include"
+            if inc_dir.is_dir() and inc_dir not in self._include_dirs:
+                self._include_dirs.append(inc_dir)
+            if resolved_root not in self._include_dirs:
+                self._include_dirs.append(resolved_root)
+
+            # Parse .hemtt/project.toml for mainprefix / prefix
+            hemtt_toml = resolved_root / ".hemtt" / "project.toml"
+            if hemtt_toml.is_file():
+                mainprefix, prefix = self._read_hemtt_prefixes(hemtt_toml)
+                if prefix:
+                    pfx_str = f"{mainprefix}/{prefix}" if mainprefix else prefix
+                    pfx_norm = pfx_str.replace("\\", "/").strip("/").lower()
+                    pair = (pfx_norm, resolved_root)
+                    if pfx_norm and pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        new_prefixes.append(pair)
+
+            # Scan $PBOPREFIX$ files across the project
+            for dirpath, dirnames, filenames in os.walk(resolved_root):
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_PREFIX_SCAN_DIRS]
+                for fname in filenames:
+                    if fname.lower() == "$pboprefix$" or fname.lower() == "$pboprefix$.txt":
+                        pbo_file = Path(dirpath) / fname
+                        try:
+                            raw = pbo_file.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        first_line = ""
+                        for ln in raw.splitlines():
+                            s = ln.strip()
+                            if s:
+                                first_line = s
+                                break
+                        if first_line:
+                            pfx_norm = first_line.replace("\\", "/").strip("/").lower()
+                            pair = (pfx_norm, Path(dirpath))
+                            if pfx_norm and pair not in seen_pairs:
+                                seen_pairs.add(pair)
+                                new_prefixes.append(pair)
+
+        # Longest prefix first so more specific addon prefixes match before root prefix
+        new_prefixes.sort(key=lambda item: len(item[0]), reverse=True)
+        self._prefix_map = new_prefixes
+
+    @staticmethod
+    def _read_hemtt_prefixes(toml_path: Path) -> tuple[str, str]:
+        try:
+            raw = toml_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "", ""
+        if tomllib is not None:
+            try:
+                data = tomllib.loads(raw)
+                mp = str(data.get("mainprefix") or "").strip()
+                pf = str(data.get("prefix") or "").strip()
+                return mp, pf
+            except Exception:
+                pass
+        mp_m = re.search(r'^\s*mainprefix\s*=\s*"([^"]+)"', raw, re.MULTILINE)
+        pf_m = re.search(r'^\s*prefix\s*=\s*"([^"]+)"', raw, re.MULTILINE)
+        return (mp_m.group(1).strip() if mp_m else ""), (pf_m.group(1).strip() if pf_m else "")
+
+    def _ensure_file_root_indexed(self, current_file: Path | None) -> None:
+        """If a file is outside known workspace roots, discover its nearest mod root."""
+        if current_file is None:
+            return
+        try:
+            resolved = current_file.resolve()
+        except OSError:
+            resolved = current_file
+        for r in self._discovered_roots:
+            try:
+                resolved.relative_to(r)
+                return
+            except ValueError:
+                continue
+        # Walk up a few parents looking for .hemtt/project.toml or include/ + addons/
+        for idx, parent in enumerate(resolved.parents):
+            if idx > 6:
+                break
+            if (parent / ".hemtt" / "project.toml").is_file() or (
+                (parent / "addons").is_dir() and (parent / "include").is_dir()
+            ):
+                self._index_roots([parent])
+                return
+
+    def resolve(self, inc_path: str, current_file: Path | None) -> Path | None:
+        self._ensure_file_root_indexed(current_file)
+        is_rooted = inc_path.startswith(("\\", "/"))
+        cleaned = inc_path.replace("\\", "/").lstrip("/")
+        if not cleaned:
+            return None
+        parts = [p for p in cleaned.split("/") if p]
+        cleaned_low = cleaned.lower()
+
+        # 1. Relative to current file first when not rooted with leading slash
+        if not is_rooted and current_file is not None:
+            found = _find_file_case_insensitive(current_file.parent, parts)
+            if found is not None:
+                return found
+
+        # 2. Match PBO / HEMTT prefixes (e.g. \z\diwako_dui\addons\main\script_mod.hpp)
+        for pfx, target_dir in self._prefix_map:
+            if cleaned_low.startswith(pfx + "/"):
+                rest = cleaned[len(pfx) + 1 :]
+                rest_parts = [p for p in rest.split("/") if p]
+                found = _find_file_case_insensitive(target_dir, rest_parts)
+                if found is not None:
+                    return found
+
+        # 3. Search workspace include/ directories and workspace roots
+        for base in self._include_dirs:
+            found = _find_file_case_insensitive(base, parts)
+            if found is not None:
+                return found
+
+        # 4. Walk up from current_file (relative addon paths or ancestor include/)
+        if current_file is not None:
+            for idx, parent in enumerate(current_file.parents):
+                if idx > 8:
+                    break
+                found = _find_file_case_insensitive(parent, parts)
+                if found is not None:
+                    return found
+                inc_sub = parent / "include"
+                if inc_sub.is_dir():
+                    found = _find_file_case_insensitive(inc_sub, parts)
+                    if found is not None:
+                        return found
+                if parent in self._discovered_roots:
+                    break
+
+        return None
 
 
 def _strip_line_comments_outside_strings(line: str) -> str:
@@ -127,6 +416,7 @@ class Preprocessor:
 
     def __init__(self, workspace_roots: Iterable[Path] = ()) -> None:
         self.workspace_roots = [Path(r) for r in workspace_roots]
+        self.include_resolver = IncludeResolver(self.workspace_roots)
 
     def process(
         self,
@@ -137,15 +427,24 @@ class Preprocessor:
         macros: dict[str, MacroDef] = dict(extra_macros or {})
         diagnostics: list[PreprocessorDiagnostic] = []
         included_files: list[str] = []
-        visited: set[Path] = set()
+        active_stack: set[Path] = set()
+        include_count = [0]
         if file_path is not None:
             try:
-                visited.add(file_path.resolve())
+                active_stack.add(file_path.resolve())
             except OSError:
                 pass
 
         out_chars: list[str] = []
         line_map: list[tuple[int, int]] = []
+
+        # For included SQF fragment files (*.inc.sqf or inside an `include/` folder) that do not
+        # explicitly include script_component.hpp, preload macro definitions from the enclosing
+        # addon's script_component.hpp so macros like GVAR/QGVAR/FUNC/LSTRING resolve cleanly.
+        if file_path is not None and not extra_macros:
+            self._preload_fragment_macros(
+                text, file_path, macros, included_files, active_stack, include_count
+            )
 
         self._process_unit(
             text=text,
@@ -154,10 +453,12 @@ class Preprocessor:
             macros=macros,
             diagnostics=diagnostics,
             included_files=included_files,
-            visited=visited,
+            active_stack=active_stack,
+            include_count=include_count,
             out_chars=out_chars,
             line_map=line_map,
             origin_line_override=None,
+            emit_code=True,
         )
 
         return PreprocessResult(
@@ -168,26 +469,50 @@ class Preprocessor:
             included_files=included_files,
         )
 
-    def _resolve_include(self, inc_path: str, current_file: Path | None) -> Path | None:
-        cleaned = inc_path.replace("\\", "/").lstrip("/")
-        candidates: list[Path] = []
-        if current_file is not None:
-            candidates.append(current_file.parent / cleaned)
-            # Walk up to look for relative addon paths
-            for parent in current_file.parents:
-                candidates.append(parent / cleaned)
-                if parent in self.workspace_roots:
-                    break
-        for root in self.workspace_roots:
-            candidates.append(root / cleaned)
+    def _preload_fragment_macros(
+        self,
+        text: str,
+        file_path: Path,
+        macros: dict[str, MacroDef],
+        included_files: list[str],
+        active_stack: set[Path],
+        include_count: list[int],
+    ) -> None:
+        name_low = file_path.name.lower()
+        parent_low = file_path.parent.name.lower()
+        if not (name_low.endswith(".inc.sqf") or parent_low == "include"):
+            return
+        if re.search(r"#\s*include\b.*script_component\.hpp", text, re.IGNORECASE):
+            return
+        for cand_dir in (file_path.parent, file_path.parent.parent):
+            sc = _find_file_case_insensitive(cand_dir, ["script_component.hpp"])
+            if sc is not None and sc not in active_stack:
+                try:
+                    sc_text = sc.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                active_stack.add(sc)
+                try:
+                    self._process_unit(
+                        text=sc_text,
+                        file_path=sc,
+                        is_root=False,
+                        macros=macros,
+                        diagnostics=[],
+                        included_files=included_files,
+                        active_stack=active_stack,
+                        include_count=include_count,
+                        out_chars=[],
+                        line_map=[],
+                        origin_line_override=0,
+                        emit_code=False,
+                    )
+                finally:
+                    active_stack.discard(sc)
+                return
 
-        for cand in candidates:
-            try:
-                if cand.is_file():
-                    return cand.resolve()
-            except OSError:
-                continue
-        return None
+    def _resolve_include(self, inc_path: str, current_file: Path | None) -> Path | None:
+        return self.include_resolver.resolve(inc_path, current_file)
 
     def _process_unit(
         self,
@@ -197,15 +522,18 @@ class Preprocessor:
         macros: dict[str, MacroDef],
         diagnostics: list[PreprocessorDiagnostic],
         included_files: list[str],
-        visited: set[Path],
+        active_stack: set[Path],
+        include_count: list[int],
         out_chars: list[str],
         line_map: list[tuple[int, int]],
         origin_line_override: int | None,
+        emit_code: bool = True,
     ) -> None:
         lines = _join_physical_lines(text)
         cond_stack: list[tuple[bool, bool]] = []  # (branch_active, any_branch_already_taken)
         in_block_comment = False
         skip_class_depth = 0
+        current_file_label = f'"{file_path.name}"' if file_path else '""'
 
         def is_active() -> bool:
             return all(active for active, _ in cond_stack)
@@ -215,7 +543,7 @@ class Preprocessor:
 
             # Track block comments so directives inside /* ... */ are ignored
             if not in_block_comment and stripped.startswith("#") and not stripped.startswith("#!"):
-                directive_text = _strip_line_comments_outside_strings(stripped[1:]).strip()
+                directive_text = _strip_comments_from_directive(stripped[1:]).strip()
                 parts = directive_text.split(None, 1)
                 cmd = parts[0].lower() if parts else ""
                 rest = parts[1].strip() if len(parts) > 1 else ""
@@ -352,8 +680,9 @@ class Preprocessor:
                     if inc_m:
                         inc_rel = inc_m.group(1) or inc_m.group(2)
                         resolved = self._resolve_include(inc_rel, file_path)
-                        if resolved is not None and resolved not in visited and len(visited) < 128:
-                            visited.add(resolved)
+                        if resolved is not None and resolved not in active_stack and include_count[0] < 256:
+                            active_stack.add(resolved)
+                            include_count[0] += 1
                             included_files.append(str(resolved))
                             try:
                                 inc_text = resolved.read_text(encoding="utf-8", errors="replace")
@@ -364,13 +693,17 @@ class Preprocessor:
                                     macros=macros,
                                     diagnostics=diagnostics,
                                     included_files=included_files,
-                                    visited=visited,
+                                    active_stack=active_stack,
+                                    include_count=include_count,
                                     out_chars=out_chars,
                                     line_map=line_map,
                                     origin_line_override=line_idx if is_root else origin_line_override,
+                                    emit_code=emit_code,
                                 )
                             except OSError:
                                 pass
+                            finally:
+                                active_stack.discard(resolved)
                     else:
                         if is_root:
                             diagnostics.append(
@@ -404,13 +737,17 @@ class Preprocessor:
             orig_line = line_idx if is_root else (origin_line_override or 0)
             if is_root:
                 expanded_chars, col_map = self._expand_line_with_map(
-                    raw_line, orig_line, macros, in_block_comment=was_in_block_comment
+                    raw_line,
+                    orig_line,
+                    macros,
+                    in_block_comment=was_in_block_comment,
+                    file_label=current_file_label,
                 )
                 out_chars.extend(expanded_chars)
                 line_map.extend(col_map)
                 out_chars.append("\n")
                 line_map.append((orig_line, len(raw_line)))
-            else:
+            elif emit_code:
                 # For included files (like .hpp), skip config `class ... { ... };` blocks
                 stripped_code = _strip_line_comments_outside_strings(raw_line).strip()
                 if skip_class_depth > 0 or (
@@ -419,7 +756,13 @@ class Preprocessor:
                     skip_class_depth = self._update_brace_depth(stripped_code, skip_class_depth)
                     continue
                 if stripped_code:
-                    expanded = self._expand_line(raw_line, macros, in_block_comment=was_in_block_comment)
+                    expanded = self._expand_line(
+                        raw_line,
+                        macros,
+                        in_block_comment=was_in_block_comment,
+                        orig_line=orig_line,
+                        file_label=current_file_label,
+                    )
                     for ch in expanded:
                         out_chars.append(ch)
                         line_map.append((orig_line, 0))
@@ -620,9 +963,17 @@ class Preprocessor:
         depth: int = 0,
         expanding: frozenset[str] = frozenset(),
         in_block_comment: bool = False,
+        orig_line: int = 0,
+        file_label: str = '""',
     ) -> str:
         chars, _ = self._expand_line_with_map(
-            line, 0, macros, depth=depth, expanding=expanding, in_block_comment=in_block_comment
+            line,
+            orig_line,
+            macros,
+            depth=depth,
+            expanding=expanding,
+            in_block_comment=in_block_comment,
+            file_label=file_label,
         )
         return "".join(chars)
 
@@ -634,8 +985,9 @@ class Preprocessor:
         depth: int = 0,
         expanding: frozenset[str] = frozenset(),
         in_block_comment: bool = False,
+        file_label: str = '""',
     ) -> tuple[list[str], list[tuple[int, int]]]:
-        if depth > 8:
+        if depth > 64:
             return list(line), [(orig_line, idx) for idx in range(len(line))]
         out: list[str] = []
         cmap: list[tuple[int, int]] = []
@@ -678,48 +1030,51 @@ class Preprocessor:
                     in_dq = False
                 i += 1
                 continue
-            if in_sq:
-                out.append(c)
-                cmap.append((orig_line, i))
+
+            if not in_sq:
+                if c == '"':
+                    in_dq = True
+                    out.append(c)
+                    cmap.append((orig_line, i))
+                    i += 1
+                    continue
                 if c == "'":
+                    in_sq = True
+                    out.append(c)
+                    cmap.append((orig_line, i))
+                    i += 1
+                    continue
+                if c == "/" and i + 1 < n and line[i + 1] == "/":
+                    for k in range(i, n):
+                        out.append(line[k])
+                        cmap.append((orig_line, k))
+                    break
+                if c == "/" and i + 1 < n and line[i + 1] == "*":
+                    close_c = line.find("*/", i + 2)
+                    if close_c == -1:
+                        for k in range(i, n):
+                            out.append(line[k])
+                            cmap.append((orig_line, k))
+                        break
+                    for k in range(i, close_c + 2):
+                        out.append(line[k])
+                        cmap.append((orig_line, k))
+                    i = close_c + 2
+                    continue
+            else:
+                # In Arma 3's preprocessor, single-quoted strings still expand macros,
+                # while keeping comment markers and double-quotes literal inside '...'.
+                if c == "'":
+                    out.append(c)
+                    cmap.append((orig_line, i))
                     if i + 1 < n and line[i + 1] == "'":
                         out.append(line[i + 1])
                         cmap.append((orig_line, i + 1))
                         i += 2
                         continue
                     in_sq = False
-                i += 1
-                continue
-
-            if c == '"':
-                in_dq = True
-                out.append(c)
-                cmap.append((orig_line, i))
-                i += 1
-                continue
-            if c == "'":
-                in_sq = True
-                out.append(c)
-                cmap.append((orig_line, i))
-                i += 1
-                continue
-            if c == "/" and i + 1 < n and line[i + 1] == "/":
-                for k in range(i, n):
-                    out.append(line[k])
-                    cmap.append((orig_line, k))
-                break
-            if c == "/" and i + 1 < n and line[i + 1] == "*":
-                close_c = line.find("*/", i + 2)
-                if close_c == -1:
-                    for k in range(i, n):
-                        out.append(line[k])
-                        cmap.append((orig_line, k))
-                    break
-                for k in range(i, close_c + 2):
-                    out.append(line[k])
-                    cmap.append((orig_line, k))
-                i = close_c + 2
-                continue
+                    i += 1
+                    continue
 
             if c.isalpha() or c == "_":
                 m = _RE_IDENT.match(line, i)
@@ -727,12 +1082,26 @@ class Preprocessor:
                 ident = m.group(0)
                 end_i = m.end()
 
+                if ident == "__FILE__" and ident not in macros:
+                    emit_span(file_label, i, end_i)
+                    i = end_i
+                    continue
+                if ident == "__LINE__" and ident not in macros:
+                    emit_span(str(orig_line + 1), i, end_i)
+                    i = end_i
+                    continue
+
                 if ident in macros and ident not in expanding:
                     macro = macros[ident]
                     next_expanding = expanding | {ident}
                     if macro.params is None:
                         expanded_body = self._expand_line(
-                            macro.body, macros, depth + 1, expanding=next_expanding
+                            macro.body,
+                            macros,
+                            depth + 1,
+                            expanding=next_expanding,
+                            orig_line=orig_line,
+                            file_label=file_label,
                         )
                         emit_span(expanded_body, i, end_i)
                         i = end_i
@@ -744,23 +1113,61 @@ class Preprocessor:
                     if j < n and line[j] == "(":
                         args, close_idx = self._parse_macro_args(line, j)
                         if close_idx != -1:
-                            rep = self._substitute_macro(macro, args)
+                            # Arma 3 preprocessor expands macro arguments before substituting
+                            # into the body (including for `#` stringification and `##` pasting).
+                            expanded_args = [
+                                self._expand_line(
+                                    a,
+                                    macros,
+                                    depth + 1,
+                                    expanding=expanding,
+                                    orig_line=orig_line,
+                                    file_label=file_label,
+                                )
+                                for a in args
+                            ]
+                            rep = self._substitute_macro(macro, expanded_args)
                             expanded_rep = self._expand_line(
-                                rep, macros, depth + 1, expanding=next_expanding
+                                rep,
+                                macros,
+                                depth + 1,
+                                expanding=next_expanding,
+                                orig_line=orig_line,
+                                file_label=file_label,
                             )
                             emit_span(expanded_rep, i, close_idx + 1)
                             i = close_idx + 1
                             continue
 
                 # Check built-in CBA/ACE fallback macros if not explicitly defined
-                if ident in _CBA_FALLBACK_PREFIXES and ident not in expanding:
+                if ident in _CBA_FALLBACK_OBJ_MACROS and ident not in expanding:
+                    fb = self._expand_cba_fallback(ident, [], macros, depth + 1, expanding)
+                    if fb is not None:
+                        emit_span(fb, i, end_i)
+                        i = end_i
+                        continue
+
+                if ident in _CBA_FALLBACK_FUNC_MACROS and ident not in expanding:
                     j = end_i
                     while j < n and line[j].isspace():
                         j += 1
                     if j < n and line[j] == "(":
                         args, close_idx = self._parse_macro_args(line, j)
                         if close_idx != -1:
-                            fb = self._expand_cba_fallback(ident, args, macros)
+                            expanded_args = [
+                                self._expand_line(
+                                    a,
+                                    macros,
+                                    depth + 1,
+                                    expanding=expanding,
+                                    orig_line=orig_line,
+                                    file_label=file_label,
+                                )
+                                for a in args
+                            ]
+                            fb = self._expand_cba_fallback(
+                                ident, expanded_args, macros, depth + 1, expanding | {ident}
+                            )
                             if fb is not None:
                                 emit_span(fb, i, close_idx + 1)
                                 i = close_idx + 1
@@ -841,29 +1248,30 @@ class Preprocessor:
                     in_dq = False
                 i += 1
                 continue
-            if in_sq:
-                out.append(c)
+
+            if not in_sq:
+                if c == '"':
+                    in_dq = True
+                    out.append(c)
+                    i += 1
+                    continue
                 if c == "'":
+                    in_sq = True
+                    out.append(c)
+                    i += 1
+                    continue
+            else:
+                if c == "'":
+                    out.append(c)
                     if i + 1 < n and body[i + 1] == "'":
                         out.append(body[i + 1])
                         i += 2
                         continue
                     in_sq = False
-                i += 1
-                continue
+                    i += 1
+                    continue
 
-            if c == '"':
-                in_dq = True
-                out.append(c)
-                i += 1
-                continue
-            if c == "'":
-                in_sq = True
-                out.append(c)
-                i += 1
-                continue
-
-            # Token pasting ## (outside strings)
+            # Token pasting ## (outside double-quoted strings)
             if c == "#" and i + 1 < n and body[i + 1] == "#":
                 while out and out[-1] in " \t":
                     out.pop()
@@ -872,7 +1280,7 @@ class Preprocessor:
                     i += 1
                 continue
 
-            # Stringification #param (outside strings)
+            # Stringification #param (outside double-quoted strings)
             if c == "#":
                 j = i + 1
                 while j < n and body[j] in " \t":
@@ -899,22 +1307,87 @@ class Preprocessor:
 
         return "".join(out)
 
-    @staticmethod
     def _expand_cba_fallback(
-        ident: str, args: list[str], macros: dict[str, MacroDef]
+        self,
+        ident: str,
+        args: list[str],
+        macros: dict[str, MacroDef],
+        depth: int = 0,
+        expanding: frozenset[str] = frozenset(),
     ) -> str | None:
-        prefix = macros["PREFIX"].body if "PREFIX" in macros else "TAG"
-        comp = macros["COMPONENT"].body if "COMPONENT" in macros else "MAIN"
+        def _macro_val(name: str, default: str) -> str:
+            if name in macros and name not in expanding:
+                val = self._expand_line(macros[name].body, macros, depth + 1, expanding | {name}).strip()
+                if val:
+                    return val
+            return default
+
+        mainprefix = _macro_val("MAINPREFIX", "x")
+        prefix = _macro_val("PREFIX", "TAG")
+        subprefix = _macro_val("SUBPREFIX", "addons")
+        comp = _macro_val("COMPONENT", "MAIN")
+        addon = f"{prefix}_{comp}"
+
+        if ident == "ADDON":
+            return addon
+        if ident == "MAIN_ADDON":
+            return f"{prefix}_main"
         if ident == "GVAR" and len(args) >= 1:
-            return f"{prefix}_{comp}_{args[0]}"
+            return f"{addon}_{args[0]}"
         if ident == "EGVAR" and len(args) >= 2:
             return f"{prefix}_{args[0]}_{args[1]}"
-        if ident in {"QGVAR", "QEGVAR", "QUOTE", "QFUNC", "QEFUNC"} and args:
-            return f'"{"_".join(args)}"'
-        if ident in {"FUNC", "LINKFUNC"} and len(args) >= 1:
-            return f"{prefix}_{comp}_fnc_{args[0]}"
+        if ident == "GVARMAIN" and len(args) >= 1:
+            return f"{prefix}_{args[0]}"
+        if ident == "QGVAR" and len(args) >= 1:
+            return f'"{addon}_{args[0]}"'
+        if ident == "QEGVAR" and len(args) >= 2:
+            return f'"{prefix}_{args[0]}_{args[1]}"'
+        if ident == "QGVARMAIN" and len(args) >= 1:
+            return f'"{prefix}_{args[0]}"'
+        if ident == "QQGVAR" and len(args) >= 1:
+            return f'""{addon}_{args[0]}""'
+        if ident == "QQEGVAR" and len(args) >= 2:
+            return f'""{prefix}_{args[0]}_{args[1]}""'
+        if ident == "QUOTE" and len(args) >= 1:
+            return f'"{args[0]}"'
+        if ident in {"FUNC", "DFUNC", "LINKFUNC"} and len(args) >= 1:
+            return f"{addon}_fnc_{args[0]}"
         if ident == "EFUNC" and len(args) >= 2:
             return f"{prefix}_{args[0]}_fnc_{args[1]}"
+        if ident == "FUNCMAIN" and len(args) >= 1:
+            return f"{prefix}_fnc_{args[0]}"
+        if ident == "QFUNC" and len(args) >= 1:
+            return f'"{addon}_fnc_{args[0]}"'
+        if ident == "QEFUNC" and len(args) >= 2:
+            return f'"{prefix}_{args[0]}_fnc_{args[1]}"'
+        if ident == "QFUNCMAIN" and len(args) >= 1:
+            return f'"{prefix}_fnc_{args[0]}"'
+        if ident in {"LSTRING", "CSTRING"} and len(args) >= 1:
+            return f'"STR_{addon}_{args[0]}"'
+        if ident in {"ELSTRING", "ECSTRING"} and len(args) >= 2:
+            return f'"STR_{prefix}_{args[0]}_{args[1]}"'
+        if ident == "LLSTRING" and len(args) >= 1:
+            return f'localize "STR_{addon}_{args[0]}"'
+        if ident == "LELSTRING" and len(args) >= 2:
+            return f'localize "STR_{prefix}_{args[0]}_{args[1]}"'
+        if ident == "PATHTOF" and len(args) >= 1:
+            return f"\\{mainprefix}\\{prefix}\\{subprefix}\\{comp}\\{args[0]}"
+        if ident == "PATHTOEF" and len(args) >= 2:
+            return f"\\{mainprefix}\\{prefix}\\{subprefix}\\{args[0]}\\{args[1]}"
+        if ident == "QPATHTOF" and len(args) >= 1:
+            return f'"\\{mainprefix}\\{prefix}\\{subprefix}\\{comp}\\{args[0]}"'
+        if ident == "QPATHTOEF" and len(args) >= 2:
+            return f'"\\{mainprefix}\\{prefix}\\{subprefix}\\{args[0]}\\{args[1]}"'
+        if ident == "PREP" and len(args) >= 1:
+            return (
+                f'["\\{mainprefix}\\{prefix}\\{subprefix}\\{comp}\\functions\\fnc_{args[0]}.sqf", '
+                f'"{addon}_fnc_{args[0]}"] call CBA_fnc_compileFunction'
+            )
+        if ident == "PREPMAIN" and len(args) >= 1:
+            return (
+                f'["\\{mainprefix}\\{prefix}\\{subprefix}\\{comp}\\functions\\fnc_{args[0]}.sqf", '
+                f'"{prefix}_fnc_{args[0]}"] call CBA_fnc_compileFunction'
+            )
         if ident.startswith("ARR_") and args:
             return ", ".join(args)
         if ident.startswith("PARAMS_") and args:

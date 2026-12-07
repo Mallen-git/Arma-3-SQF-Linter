@@ -131,6 +131,7 @@ All settings can be configured per-user or per-workspace under `sqfLinter.*`:
 | `sqfLinter.checkUnusedLocals` | `boolean` | `false` | Show hints for declared local variables that are never read in their scope. |
 | `sqfLinter.checkCommandCase` | `boolean` | `false` | Show info diagnostics when SQF command casing differs from canonical wiki spelling. |
 | `sqfLinter.ignoredGlobals` | `string[]` | `[]` | Global variable names (e.g. Eden-placed objects or mission triggers) to ignore in unknown-global checks. |
+| `sqfLinter.disabledRules` | `string[]` | `[]` | Diagnostic rule codes (e.g. `"LNT004"`, `"LNT008"`) to suppress across the workspace. |
 | `sqfLinter.ignoredFiles` | `string[]` | `["cba_settings.sqf"]` | SQF filenames or glob patterns (e.g. `"legacy/*.sqf"`) excluded from linting diagnostics. |
 | `sqfLinter.hemttCompatibility` | `string` | `"auto"` | Compatibility mode for `BrettMayson.hemtt` (`"auto"`, `"on"`, `"off"`). Suppresses overlapping built-in SQF command & `.hemtt` command hover cards and built-in SQF command & local-variable autocomplete entries while keeping linting, syntax/semantic highlighting, Go to Definition, variable type hovers, and BI/mod/custom function hovers & completions. |
 
@@ -161,7 +162,32 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) to run:
 | Command | Title | Description |
 |---|---|---|
 | `sqfLinter.fixCommandCase` | **SQF Linter: Fix Command Casing in Current File** | Normalizes all built-in SQF commands in the active file to their canonical wiki casing. |
+| `sqfLinter.suppressDiagnostic` | **SQF Linter: Suppress Warning / Error...** | Suppress a warning or error on the current line, in the file, or via workspace settings (also available from the editor right-click menu). |
 | `sqfLinter.reloadConfigs` | **SQF Linter: Reload Configs & Custom Functions** | Manually re-scans `CfgFunctions`, `PREP` macros, `.hemtt/commands/*.yml`, and workspace globals. |
+
+---
+
+## Suppressing Warnings & Errors
+
+You can suppress individual warnings or errors in three ways:
+
+1. **Right-click menu**: Right-click on any SQF warning/error (or anywhere on its line) and choose **SQF Linter: Suppress Warning / Error...**.
+2. **Quick Fix (`Ctrl+.` / lightbulb / hover Quick Fix)**: Choose to suppress the code on the current line, in the file, add an unknown global to `sqfLinter.ignoredGlobals`, or disable the rule in `sqfLinter.disabledRules`.
+3. **Inline comment directives**:
+   ```sqf
+   // sqf-disable-next-line LNT004 -- external mod global
+   if (ACRE_IS_SPECTATOR) then {};
+
+   hint str unknownVar; // sqf-disable-line LNT004
+
+   // sqf-disable-file LNT004, LNT008
+
+   // sqf-disable LNT004
+   hint str externalA;
+   hint str externalB;
+   // sqf-enable LNT004
+   ```
+   Omit the diagnostic code (e.g., `// sqf-disable-next-line`) to suppress all diagnostics on that line or block.
 
 ---
 

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .preprocessor import IncludeResolver
+
 try:
     import yaml
 except ImportError:  # pragma: no cover
@@ -652,6 +654,10 @@ class ConfigRegistry:
         self._sqf_file_globals: dict[Path, set[str]] = {}
         self._sqf_file_global_defs: dict[Path, dict[str, list[GlobalVarDef]]] = {}
         self._sqf_file_analyzed_globals: dict[Path, dict[str, list[GlobalVarDef]]] = {}
+        self._sqf_file_sync_call_sites: dict[Path, dict[str, list[dict[str, frozenset[str]]]]] = {}
+        self._sync_call_locals: dict[str, dict[str, frozenset[str]]] = {}
+        self._file_to_func_names: dict[Path, list[str]] = {}
+        self._include_resolver = IncludeResolver(self.workspace_roots)
         self.reload()
 
     def set_workspace_roots(self, roots: list[Path]) -> None:
@@ -668,6 +674,10 @@ class ConfigRegistry:
         self._sqf_file_globals.clear()
         self._sqf_file_global_defs.clear()
         self._sqf_file_analyzed_globals.clear()
+        self._sqf_file_sync_call_sites.clear()
+        self._sync_call_locals.clear()
+        self._file_to_func_names.clear()
+        self._include_resolver = IncludeResolver(self.workspace_roots)
 
         for root in self.workspace_roots:
             if not root.is_dir():
@@ -703,6 +713,42 @@ class ConfigRegistry:
         self.workspace_globals = merged_globals
         self.global_vars = merged_global_defs
 
+        file_to_funcs: dict[Path, list[str]] = {}
+        for fn_low, fn in self.functions.items():
+            if fn.file_path is not None:
+                file_to_funcs.setdefault(self._file_key(fn.file_path), []).append(fn_low)
+        self._file_to_func_names = file_to_funcs
+        self._rebuild_sync_call_locals()
+
+    def _rebuild_sync_call_locals(self) -> None:
+        by_target: dict[str, list[dict[str, frozenset[str]]]] = {}
+        for file_map in self._sqf_file_sync_call_sites.values():
+            for target_low, site_list in file_map.items():
+                by_target.setdefault(target_low, []).extend(site_list)
+
+        agg: dict[str, dict[str, frozenset[str]]] = {}
+        for target_low, sites in by_target.items():
+            if not sites:
+                continue
+            common_vars = set(sites[0].keys())
+            for s in sites[1:]:
+                common_vars &= set(s.keys())
+            if not common_vars:
+                continue
+            merged_types: dict[str, frozenset[str]] = {}
+            for vlow in common_vars:
+                tset: set[str] = set()
+                any_t = False
+                for s in sites:
+                    vt = s.get(vlow, _TYPE_ANY)
+                    if not vt or "Anything" in vt:
+                        any_t = True
+                        break
+                    tset.update(vt)
+                merged_types[vlow] = _TYPE_ANY if any_t or not tset else frozenset(tset)
+            agg[target_low] = merged_types
+        self._sync_call_locals = agg
+
     @staticmethod
     def _file_key(fpath: Path) -> Path:
         try:
@@ -733,6 +779,52 @@ class ConfigRegistry:
 
     def global_type_signature(self) -> frozenset[tuple[str, frozenset[str]]]:
         return frozenset((k, compute_global_type(v)) for k, v in self.global_vars.items())
+
+    def sync_call_locals_signature(self) -> frozenset[tuple[str, frozenset[tuple[str, frozenset[str]]]]]:
+        return frozenset(
+            (target, frozenset(vmap.items())) for target, vmap in self._sync_call_locals.items()
+        )
+
+    def get_sync_call_locals(self, target_name: str) -> dict[str, frozenset[str]]:
+        return dict(self._sync_call_locals.get(target_name.lower(), ()))
+
+    def get_caller_locals_for_file(self, fpath: Path | None) -> dict[str, frozenset[str]]:
+        if fpath is None:
+            return {}
+        fn_names = self._file_to_func_names.get(self._file_key(fpath))
+        if not fn_names:
+            return {}
+        sites = [self._sync_call_locals[fn] for fn in fn_names if fn in self._sync_call_locals]
+        if not sites:
+            return {}
+        common = set(sites[0].keys())
+        for s in sites[1:]:
+            common &= set(s.keys())
+        out: dict[str, frozenset[str]] = {}
+        for vlow in common:
+            tset: set[str] = set()
+            any_t = False
+            for s in sites:
+                vt = s.get(vlow, _TYPE_ANY)
+                if not vt or "Anything" in vt:
+                    any_t = True
+                    break
+                tset.update(vt)
+            out[vlow] = _TYPE_ANY if any_t or not tset else frozenset(tset)
+        return out
+
+    def update_sync_call_sites(
+        self, fpath: Path, sync_call_sites: dict[str, list[dict[str, frozenset[str]]]]
+    ) -> bool:
+        """Store synchronous call-site caller locals for a file; return True if aggregate changed."""
+        key = self._file_key(fpath)
+        prev_sig = self.sync_call_locals_signature()
+        if sync_call_sites:
+            self._sqf_file_sync_call_sites[key] = sync_call_sites
+        else:
+            self._sqf_file_sync_call_sites.pop(key, None)
+        self._rebuild_sync_call_locals()
+        return self.sync_call_locals_signature() != prev_sig
 
     def update_analyzed_globals(self, fpath: Path, global_defs: dict[str, list[GlobalVarDef]]) -> bool:
         """Store AST-inferred global definitions for a file and return True if aggregate types/names changed."""
@@ -807,11 +899,15 @@ class ConfigRegistry:
             return ""
 
         def _repl(m: re.Match[str]) -> str:
-            rel = (m.group(1) or m.group(2)).replace("\\", "/").lstrip("/")
+            raw_inc = m.group(1) or m.group(2)
+            cand = self._include_resolver.resolve(raw_inc, resolved)
+            if cand is not None and cand.is_file():
+                return self._expand_config_includes(cand, root, visited)
+            rel = raw_inc.replace("\\", "/").lstrip("/")
             for base in (resolved.parent, root):
-                cand = base / rel
-                if cand.is_file():
-                    return self._expand_config_includes(cand, root, visited)
+                fallback = base / rel
+                if fallback.is_file():
+                    return self._expand_config_includes(fallback, root, visited)
             return ""
 
         return _RE_INCLUDE.sub(_repl, text)
@@ -1025,9 +1121,14 @@ class ConfigRegistry:
                     continue
                 fpath = comp_dir / fname
                 try:
-                    txt = _strip_comments(fpath.read_text(encoding="utf-8", errors="replace"))
+                    raw_txt = _strip_comments(fpath.read_text(encoding="utf-8", errors="replace"))
                 except OSError:
                     continue
+                # Strip preprocessor directives (e.g. `#define PREP(fncName) ...`) so macro
+                # definitions aren't misread as PREP function invocations.
+                txt = "\n".join(
+                    ln for ln in raw_txt.splitlines() if not ln.lstrip().startswith("#")
+                )
                 for m in _RE_PREP.finditer(txt):
                     fn_short = m.group(1)
                     full_name = f"{prefix}_{component}_fnc_{fn_short}"
@@ -1298,8 +1399,9 @@ class ConfigRegistry:
         removed_g = self._sqf_file_globals.pop(key, None) is not None
         self._sqf_file_global_defs.pop(key, None)
         removed_ag = self._sqf_file_analyzed_globals.pop(key, None) is not None
+        removed_sc = self._sqf_file_sync_call_sites.pop(key, None) is not None
         removed_f = self._sqf_file_functions.pop(key, None) is not None
-        if refreshed_cfg or removed_g or removed_ag or removed_f:
+        if refreshed_cfg or removed_g or removed_ag or removed_sc or removed_f:
             self._rebuild_sqf_aggregates()
         curr_all = (frozenset(self.workspace_globals), frozenset(self.functions), self.global_type_signature())
         return curr_all != prev_all

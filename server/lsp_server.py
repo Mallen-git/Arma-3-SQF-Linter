@@ -115,8 +115,11 @@ class SQFLanguageServer:
         self._path_to_uri: dict[Path, str] = {}
         self._published_uris: set[str] = set()
         self._last_broadcast_symbols: tuple[
-            frozenset[str], frozenset[str], frozenset[tuple[str, frozenset[str]]]
-        ] = (frozenset(), frozenset(), frozenset())
+            frozenset[str],
+            frozenset[str],
+            frozenset[tuple[str, frozenset[str]]],
+            frozenset[tuple[str, frozenset[tuple[str, frozenset[str]]]]],
+        ] = (frozenset(), frozenset(), frozenset(), frozenset())
         self._recent_config_mtimes: dict[Path, int] = {}
         self._shutdown_requested = False
 
@@ -170,7 +173,7 @@ class SQFLanguageServer:
                         },
                         "serverInfo": {
                             "name": "arma3-sqf-linter",
-                            "version": "1.1.0",
+                            "version": "1.2.0",
                         },
                     },
                 }
@@ -457,6 +460,13 @@ class SQFLanguageServer:
         ignored = cfg.get("ignoredGlobals")
         ignored_set = {str(x).lower() for x in ignored} if isinstance(ignored, list) else set()
 
+        disabled_raw = cfg.get("disabledRules")
+        disabled_rules = (
+            {str(x).strip().upper() for x in disabled_raw if str(x).strip()}
+            if isinstance(disabled_raw, list)
+            else set()
+        )
+
         if "ignoredFiles" in cfg:
             raw_ignored_files = cfg.get("ignoredFiles")
             if isinstance(raw_ignored_files, list):
@@ -484,6 +494,7 @@ class SQFLanguageServer:
             type_check_severity=str(cfg.get("typeCheckSeverity", "warning")),
             check_unused_locals=bool(cfg.get("checkUnusedLocals", False)),
             ignored_globals=ignored_set,
+            disabled_rules=disabled_rules,
         )
 
     @staticmethod
@@ -495,11 +506,17 @@ class SQFLanguageServer:
 
     def _current_symbols(
         self,
-    ) -> tuple[frozenset[str], frozenset[str], frozenset[tuple[str, frozenset[str]]]]:
+    ) -> tuple[
+        frozenset[str],
+        frozenset[str],
+        frozenset[tuple[str, frozenset[str]]],
+        frozenset[tuple[str, frozenset[tuple[str, frozenset[str]]]]],
+    ]:
         return (
             frozenset(self.config_registry.workspace_globals),
             frozenset(self.config_registry.functions),
             self.config_registry.global_type_signature(),
+            self.config_registry.sync_call_locals_signature(),
         )
 
     def _is_ignored_path(self, p: Path) -> bool:
@@ -603,6 +620,7 @@ class SQFLanguageServer:
         self.analyses[uri] = res
         if fpath is not None:
             self.config_registry.update_analyzed_globals(fpath, res.global_defs)
+            self.config_registry.update_sync_call_sites(fpath, res.sync_call_sites)
         self._published_uris.add(uri)
         lsp_diags = [self._to_lsp_diag(d) for d in res.diagnostics]
         return {
@@ -630,6 +648,7 @@ class SQFLanguageServer:
 
     def _analyze_workspace_files(self) -> list[dict[str, Any]]:
         prev_types = self.config_registry.global_type_signature()
+        prev_calls = self.config_registry.sync_call_locals_signature()
         msgs_by_uri: dict[str, dict[str, Any]] = {}
         active_uris: set[str] = set()
         sqf_files = self._iter_workspace_sqf_files()
@@ -646,9 +665,12 @@ class SQFLanguageServer:
                     msgs_by_uri[uri] = self._analyze_file_on_disk(fpath, uri_override=uri)
 
         _run_pass()
-        # If AST analysis refined any global variable types (e.g. command/function return types),
-        # run one follow-up pass so files analyzed earlier see the updated types.
-        if self.config_registry.global_type_signature() != prev_types:
+        # If AST analysis refined any global variable types or cross-file synchronous call-site
+        # locals, run one follow-up pass so files analyzed earlier see the updated context.
+        if (
+            self.config_registry.global_type_signature() != prev_types
+            or self.config_registry.sync_call_locals_signature() != prev_calls
+        ):
             _run_pass()
 
         self._last_broadcast_symbols = self._current_symbols()
@@ -1531,13 +1553,96 @@ class SQFLanguageServer:
         b_end = (int(b.get("end", {}).get("line", 0)), int(b.get("end", {}).get("character", 0)))
         return a_start <= b_end and b_start <= a_end
 
+    @staticmethod
+    def _append_code_to_directive_line(line_text: str, directive_kind: str, code: str) -> str | None:
+        """If `line_text` is a pure `// sqf-<directive_kind> CODE1, ...` comment, append `code`."""
+        m = re.match(
+            rf"^([ \t]*//\s*sqf-{re.escape(directive_kind)}\b(?:\s*:?\s*))(.*)$",
+            line_text,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        prefix, tail = m.group(1), m.group(2)
+        reason_part = ""
+        if "--" in tail:
+            code_part, rest = tail.split("--", 1)
+            reason_part = " --" + rest
+        else:
+            code_part = tail
+        existing_codes: list[str] = []
+        extra_tokens: list[str] = []
+        for tok in re.split(r"[\s,]+", code_part.strip()):
+            if not tok:
+                continue
+            if not extra_tokens and re.match(r"^[A-Za-z]{2,4}\d{3}$", tok):
+                existing_codes.append(tok.upper())
+            else:
+                extra_tokens.append(tok)
+        if not existing_codes:
+            return None
+        code_up = code.upper()
+        if code_up not in existing_codes:
+            existing_codes.append(code_up)
+        extra_suffix = (" " + " ".join(extra_tokens)) if extra_tokens else ""
+        sep = "" if prefix.endswith((" ", "\t")) else " "
+        return f"{prefix}{sep}{', '.join(existing_codes)}{extra_suffix}{reason_part}"
+
+    @classmethod
+    def _build_suppress_line_edit(cls, text: str, target_line: int, code: str | None) -> dict[str, Any]:
+        raw_lines = text.splitlines()
+        line_idx = max(0, min(target_line, len(raw_lines)))
+        if code and line_idx > 0:
+            prev_line = raw_lines[line_idx - 1]
+            updated = cls._append_code_to_directive_line(prev_line, "disable-next-line", code)
+            if updated is not None:
+                return {
+                    "range": {
+                        "start": {"line": line_idx - 1, "character": 0},
+                        "end": {"line": line_idx - 1, "character": len(prev_line)},
+                    },
+                    "newText": updated,
+                }
+        indent = ""
+        if line_idx < len(raw_lines):
+            row = raw_lines[line_idx]
+            indent = row[: len(row) - len(row.lstrip(" \t"))]
+        directive = f"{indent}// sqf-disable-next-line {code.upper()}\n" if code else f"{indent}// sqf-disable-next-line\n"
+        return {
+            "range": {
+                "start": {"line": line_idx, "character": 0},
+                "end": {"line": line_idx, "character": 0},
+            },
+            "newText": directive,
+        }
+
+    @classmethod
+    def _build_suppress_file_edit(cls, text: str, code: str | None) -> dict[str, Any]:
+        raw_lines = text.splitlines()
+        if code:
+            for idx, row in enumerate(raw_lines[:10]):
+                updated = cls._append_code_to_directive_line(row, "disable-file", code)
+                if updated is not None:
+                    return {
+                        "range": {
+                            "start": {"line": idx, "character": 0},
+                            "end": {"line": idx, "character": len(row)},
+                        },
+                        "newText": updated,
+                    }
+        directive = f"// sqf-disable-file {code.upper()}\n" if code else "// sqf-disable-file\n"
+        return {
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0},
+            },
+            "newText": directive,
+        }
+
     def _code_actions(
         self, uri: str, req_range: dict[str, Any], context: dict[str, Any]
     ) -> list[dict[str, Any]]:
         raw_edits = self._collect_command_case_edits(uri)
-        if not raw_edits:
-            return []
-
         only_kinds = context.get("only") or []
         want_quickfix = not only_kinds or any(str(k).startswith("quickfix") for k in only_kinds)
         want_fixall = not only_kinds or any(str(k).startswith("source.fixAll") for k in only_kinds)
@@ -1545,42 +1650,108 @@ class SQFLanguageServer:
         actions: list[dict[str, Any]] = []
         overlapping_count = 0
 
-        if want_quickfix and req_range:
-            for ed in raw_edits:
-                if self._ranges_overlap(ed["range"], req_range):
-                    overlapping_count += 1
-                    actions.append(
-                        {
-                            "title": f"Change '{ed['_oldText']}' to '{ed['newText']}'",
-                            "kind": "quickfix",
-                            "isPreferred": True,
-                            "edit": {
-                                "changes": {
-                                    uri: [
-                                        {"range": ed["range"], "newText": ed["newText"]}
-                                    ]
-                                }
-                            },
-                        }
-                    )
+        if raw_edits:
+            if want_quickfix and req_range:
+                for ed in raw_edits:
+                    if self._ranges_overlap(ed["range"], req_range):
+                        overlapping_count += 1
+                        actions.append(
+                            {
+                                "title": f"Change '{ed['_oldText']}' to '{ed['newText']}'",
+                                "kind": "quickfix",
+                                "isPreferred": True,
+                                "edit": {
+                                    "changes": {
+                                        uri: [
+                                            {"range": ed["range"], "newText": ed["newText"]}
+                                        ]
+                                    }
+                                },
+                            }
+                        )
 
-        clean_all = [{"range": ed["range"], "newText": ed["newText"]} for ed in raw_edits]
-        if want_fixall:
-            actions.append(
-                {
-                    "title": f"Fix all SQF command casing in file ({len(clean_all)})",
-                    "kind": "source.fixAll",
-                    "edit": {"changes": {uri: clean_all}},
-                }
-            )
-        if want_quickfix and overlapping_count > 0 and len(clean_all) > 1:
-            actions.append(
-                {
-                    "title": f"Fix all SQF command casing in file ({len(clean_all)})",
-                    "kind": "quickfix",
-                    "edit": {"changes": {uri: clean_all}},
-                }
-            )
+            clean_all = [{"range": ed["range"], "newText": ed["newText"]} for ed in raw_edits]
+            if want_fixall:
+                actions.append(
+                    {
+                        "title": f"Fix all SQF command casing in file ({len(clean_all)})",
+                        "kind": "source.fixAll",
+                        "edit": {"changes": {uri: clean_all}},
+                    }
+                )
+            if want_quickfix and overlapping_count > 0 and len(clean_all) > 1:
+                actions.append(
+                    {
+                        "title": f"Fix all SQF command casing in file ({len(clean_all)})",
+                        "kind": "quickfix",
+                        "edit": {"changes": {uri: clean_all}},
+                    }
+                )
+
+        # Per-diagnostic suppression Quick Fixes
+        if want_quickfix and req_range:
+            analysis = self.analyses.get(uri)
+            text = self.documents.get(uri, "")
+            if analysis and analysis.diagnostics:
+                seen_line_codes: set[tuple[int, str]] = set()
+                seen_file_codes: set[str] = set()
+                seen_globals: set[str] = set()
+                for d in analysis.diagnostics:
+                    d_range = {
+                        "start": {"line": max(0, d.line), "character": max(0, d.col)},
+                        "end": {"line": max(0, d.end_line), "character": max(0, d.end_col)},
+                    }
+                    if not self._ranges_overlap(d_range, req_range):
+                        continue
+                    code = d.code.upper()
+                    if (d.line, code) not in seen_line_codes:
+                        seen_line_codes.add((d.line, code))
+                        line_edit = self._build_suppress_line_edit(text, d.line, code)
+                        actions.append(
+                            {
+                                "title": f"Suppress {code} on this line",
+                                "kind": "quickfix",
+                                "edit": {"changes": {uri: [line_edit]}},
+                            }
+                        )
+                    if code == "LNT004":
+                        gm = re.search(r"Unknown global identifier or function '([^']+)'", d.message)
+                        if gm:
+                            gname = gm.group(1)
+                            if gname.lower() not in seen_globals:
+                                seen_globals.add(gname.lower())
+                                actions.append(
+                                    {
+                                        "title": f"Ignore global '{gname}' in workspace settings",
+                                        "kind": "quickfix",
+                                        "command": {
+                                            "command": "sqfLinter.addIgnoredGlobal",
+                                            "title": f"Ignore global '{gname}'",
+                                            "arguments": [gname],
+                                        },
+                                    }
+                                )
+                    if code not in seen_file_codes:
+                        seen_file_codes.add(code)
+                        file_edit = self._build_suppress_file_edit(text, code)
+                        actions.append(
+                            {
+                                "title": f"Suppress {code} in this file",
+                                "kind": "quickfix",
+                                "edit": {"changes": {uri: [file_edit]}},
+                            }
+                        )
+                        actions.append(
+                            {
+                                "title": f"Disable rule {code} in workspace settings",
+                                "kind": "quickfix",
+                                "command": {
+                                    "command": "sqfLinter.disableRule",
+                                    "title": f"Disable rule {code}",
+                                    "arguments": [code],
+                                },
+                            }
+                        )
 
         return actions
 
