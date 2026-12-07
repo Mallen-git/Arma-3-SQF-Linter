@@ -70,6 +70,13 @@ All `.sqf` files in your workspace are analyzed automatically on startup (exclud
 - **Go to Definition (`F12`)**: Jump directly to custom function source files (`CfgFunctions`, `PREP`, `TAG_fnc_*`) or local variable declarations.
 - **Syntax & Semantic Highlighting**: Combines a full SQF TextMate grammar with LSP semantic tokens to clearly distinguish control flow, language constants, built-in commands, functions, preprocessor macros, magic variables, and user locals.
 
+### HEMTT Extension Compatibility
+
+- Automatically detects the [HEMTT VS Code extension](https://github.com/BrettMayson/HEMTT) (`BrettMayson.hemtt`) when `sqfLinter.hemttCompatibility` is set to `"auto"` (default).
+- When active, suppresses SQF Linter's overlapping hover cards (built-in SQF commands and `.hemtt/commands/*.yml`) and overlapping autocomplete entries (built-in SQF commands and local variables) so HEMTT handles them without duplicates.
+- Keeps SQF Linter's real-time diagnostics, scope/type checking, syntax & LSP semantic highlighting, command-casing Quick Fixes, Go to Definition (`F12`), inferred local/global variable hovers, `#define` macro hovers, event handler string hovers, custom workspace function (`CfgFunctions`/`PREP`) hovers & completions, global variable completions, and BI/CBA/ACE3/ACRE2/TFAR/ZEN mod function hovers & completions.
+- Set `sqfLinter.hemttCompatibility` to `"on"` to force compatibility mode or `"off"` to always enable all SQF Linter features.
+
 ### Command Casing Auto-Fix
 
 - Enable `sqfLinter.checkCommandCase` to highlight commands whose casing differs from their canonical wiki spelling (e.g. `setpos` → `setPos`).
@@ -125,6 +132,7 @@ All settings can be configured per-user or per-workspace under `sqfLinter.*`:
 | `sqfLinter.checkCommandCase` | `boolean` | `false` | Show info diagnostics when SQF command casing differs from canonical wiki spelling. |
 | `sqfLinter.ignoredGlobals` | `string[]` | `[]` | Global variable names (e.g. Eden-placed objects or mission triggers) to ignore in unknown-global checks. |
 | `sqfLinter.ignoredFiles` | `string[]` | `["cba_settings.sqf"]` | SQF filenames or glob patterns (e.g. `"legacy/*.sqf"`) excluded from linting diagnostics. |
+| `sqfLinter.hemttCompatibility` | `string` | `"auto"` | Compatibility mode for `BrettMayson.hemtt` (`"auto"`, `"on"`, `"off"`). Suppresses overlapping built-in SQF command & `.hemtt` command hover cards and built-in SQF command & local-variable autocomplete entries while keeping linting, syntax/semantic highlighting, Go to Definition, variable type hovers, and BI/mod/custom function hovers & completions. |
 
 #### Example `.vscode/settings.json`
 

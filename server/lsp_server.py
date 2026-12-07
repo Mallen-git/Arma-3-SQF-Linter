@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .analyzer import (
+    MAGIC_GLOBAL_TYPES,
+    MAGIC_GLOBAL_VARS,
     MAGIC_LOCAL_TYPES,
     MAGIC_LOCAL_VARS,
     TYPE_ANY,
@@ -22,7 +24,7 @@ from .analyzer import (
     SQFAnalyzer,
     _format_type_set,
 )
-from .config_loader import ConfigRegistry
+from .config_loader import ConfigRegistry, GlobalVarDef, compute_global_type
 from .lexer import SQFLexer
 from .wiki_db import WikiDatabase, sanitize_hover_desc
 
@@ -107,11 +109,14 @@ class SQFLanguageServer:
         self.analyzer = SQFAnalyzer(self.wiki_db, self.config_registry, [])
         self.options = AnalyzerOptions()
         self.ignored_files: list[str] = ["cba_settings.sqf"]
+        self.hemtt_compat: bool = False
         self.documents: dict[str, str] = {}
         self.analyses: dict[str, AnalysisResult] = {}
         self._path_to_uri: dict[Path, str] = {}
         self._published_uris: set[str] = set()
-        self._last_broadcast_symbols: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
+        self._last_broadcast_symbols: tuple[
+            frozenset[str], frozenset[str], frozenset[tuple[str, frozenset[str]]]
+        ] = (frozenset(), frozenset(), frozenset())
         self._recent_config_mtimes: dict[Path, int] = {}
         self._shutdown_requested = False
 
@@ -165,7 +170,7 @@ class SQFLanguageServer:
                         },
                         "serverInfo": {
                             "name": "arma3-sqf-linter",
-                            "version": "1.0.1",
+                            "version": "1.1.0",
                         },
                     },
                 }
@@ -225,7 +230,7 @@ class SQFLanguageServer:
                         break
                 if config_changed:
                     self._recent_config_mtimes.clear()
-                    self.config_registry.reload()
+                    self._reload_configs()
                     outbound.extend(self._analyze_all_tracked_and_workspace())
                     return outbound
 
@@ -257,7 +262,7 @@ class SQFLanguageServer:
 
         if method == "sqfLinter/reloadConfigs":
             self._recent_config_mtimes.clear()
-            self.config_registry.reload()
+            self._reload_configs()
             outbound.extend(self._analyze_all_tracked_and_workspace())
             if msg_id is not None:
                 outbound.append({"jsonrpc": "2.0", "id": msg_id, "result": {"functions": len(self.config_registry.functions)}})
@@ -272,6 +277,9 @@ class SQFLanguageServer:
                 if stale_uri:
                     outbound.append(self._empty_diagnostics_msg(stale_uri))
                 self.documents[uri] = text
+                p = uri_to_path(uri)
+                if p and p.name.lower().endswith(".sqf"):
+                    self.config_registry.index_sqf_file(p, text)
                 outbound.append(self._analyze_and_publish(uri))
             return outbound
 
@@ -286,7 +294,7 @@ class SQFLanguageServer:
                 self.documents[uri] = changes[-1].get("text", "")
                 p = uri_to_path(uri)
                 if p and p.name.lower().endswith((".hpp", ".ext", ".cpp")):
-                    self.config_registry.reload()
+                    self._reload_configs()
                 elif p and p.name.lower().endswith(".sqf"):
                     self.config_registry.index_sqf_file(p, self.documents[uri])
                 outbound.append(self._analyze_and_publish(uri))
@@ -315,15 +323,19 @@ class SQFLanguageServer:
                         self._recent_config_mtimes[resolved_p] = resolved_p.stat().st_mtime_ns
                     except OSError:
                         pass
-                    self.config_registry.reload()
+                    self._reload_configs()
                     outbound.extend(self._analyze_all_tracked_and_workspace())
                     return outbound
                 if p.name.lower().endswith(".sqf"):
                     text_for_index = self.documents.get(uri)
                     self.config_registry.index_sqf_file(p, text_for_index)
+                    saved_msg = self._analyze_and_publish(uri) if uri in self.documents else None
                     if self._current_symbols() != self._last_broadcast_symbols:
                         outbound.extend(self._analyze_all_tracked_and_workspace())
                         return outbound
+                    if saved_msg is not None:
+                        outbound.append(saved_msg)
+                    return outbound
             if uri and uri in self.documents:
                 outbound.append(self._analyze_and_publish(uri))
             return outbound
@@ -337,11 +349,14 @@ class SQFLanguageServer:
                 if fpath is not None and fpath.is_file() and fpath.suffix.lower() == ".sqf":
                     # Restore on-disk symbol table & diagnostics for saved files
                     self.config_registry.index_sqf_file(fpath)
+                    disk_msg = self._analyze_file_on_disk(fpath, uri_override=uri)
                     if self._current_symbols() != self._last_broadcast_symbols:
                         outbound.extend(self._analyze_all_tracked_and_workspace())
                     else:
-                        outbound.append(self._analyze_file_on_disk(fpath, uri_override=uri))
+                        outbound.append(disk_msg)
                 else:
+                    if fpath is not None and fpath.suffix.lower() == ".sqf":
+                        self.config_registry.remove_sqf_file(fpath)
                     self.analyses.pop(uri, None)
                     self._published_uris.discard(uri)
                     outbound.append(self._empty_diagnostics_msg(uri))
@@ -409,6 +424,13 @@ class SQFLanguageServer:
         self.config_registry.set_workspace_roots(roots)
         self.analyzer.set_workspace_roots(roots)
 
+    def _reload_configs(self) -> None:
+        self.config_registry.reload()
+        for doc_uri, doc_text in self.documents.items():
+            p = uri_to_path(doc_uri)
+            if p and p.name.lower().endswith(".sqf"):
+                self.config_registry.index_sqf_file(p, doc_text)
+
     def _apply_settings(self, cfg: dict[str, Any]) -> None:
         if not isinstance(cfg, dict):
             return
@@ -446,6 +468,15 @@ class SQFLanguageServer:
             else:
                 self.ignored_files = []
 
+        if "hemttCompatibilityActive" in cfg:
+            self.hemtt_compat = bool(cfg.get("hemttCompatibilityActive"))
+        elif "hemttCompatibility" in cfg:
+            raw_hc = cfg.get("hemttCompatibility")
+            if isinstance(raw_hc, bool):
+                self.hemtt_compat = raw_hc
+            elif isinstance(raw_hc, str):
+                self.hemtt_compat = raw_hc.strip().lower() == "on"
+
         self.options = AnalyzerOptions(
             check_missing_private=bool(cfg.get("checkMissingPrivate", False)),
             check_command_case=bool(cfg.get("checkCommandCase", False)),
@@ -462,10 +493,13 @@ class SQFLanguageServer:
         except OSError:
             return p
 
-    def _current_symbols(self) -> tuple[frozenset[str], frozenset[str]]:
+    def _current_symbols(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[tuple[str, frozenset[str]]]]:
         return (
             frozenset(self.config_registry.workspace_globals),
             frozenset(self.config_registry.functions),
+            self.config_registry.global_type_signature(),
         )
 
     def _is_ignored_path(self, p: Path) -> bool:
@@ -567,6 +601,8 @@ class SQFLanguageServer:
 
         res = self.analyzer.analyze(text, file_path=fpath, options=self.options)
         self.analyses[uri] = res
+        if fpath is not None:
+            self.config_registry.update_analyzed_globals(fpath, res.global_defs)
         self._published_uris.add(uri)
         lsp_diags = [self._to_lsp_diag(d) for d in res.diagnostics]
         return {
@@ -593,18 +629,30 @@ class SQFLanguageServer:
         return self._analyze_text_and_publish(uri, text, fpath)
 
     def _analyze_workspace_files(self) -> list[dict[str, Any]]:
-        self._last_broadcast_symbols = self._current_symbols()
-        msgs: list[dict[str, Any]] = []
+        prev_types = self.config_registry.global_type_signature()
+        msgs_by_uri: dict[str, dict[str, Any]] = {}
         active_uris: set[str] = set()
-        for fpath in self._iter_workspace_sqf_files():
-            resolved = self._safe_resolve(fpath)
-            uri = self._path_to_uri.get(resolved) or path_to_uri(resolved)
-            self._path_to_uri.setdefault(resolved, uri)
-            active_uris.add(uri)
-            if uri in self.documents:
-                msgs.append(self._analyze_and_publish(uri))
-            else:
-                msgs.append(self._analyze_file_on_disk(fpath, uri_override=uri))
+        sqf_files = self._iter_workspace_sqf_files()
+
+        def _run_pass() -> None:
+            for fpath in sqf_files:
+                resolved = self._safe_resolve(fpath)
+                uri = self._path_to_uri.get(resolved) or path_to_uri(resolved)
+                self._path_to_uri.setdefault(resolved, uri)
+                active_uris.add(uri)
+                if uri in self.documents:
+                    msgs_by_uri[uri] = self._analyze_and_publish(uri)
+                else:
+                    msgs_by_uri[uri] = self._analyze_file_on_disk(fpath, uri_override=uri)
+
+        _run_pass()
+        # If AST analysis refined any global variable types (e.g. command/function return types),
+        # run one follow-up pass so files analyzed earlier see the updated types.
+        if self.config_registry.global_type_signature() != prev_types:
+            _run_pass()
+
+        self._last_broadcast_symbols = self._current_symbols()
+        msgs = list(msgs_by_uri.values())
         # Clear diagnostics for stale or newly-ignored URIs that are not open
         for old_uri in list(self._published_uris):
             if old_uri not in active_uris and old_uri not in self.documents:
@@ -776,6 +824,119 @@ class SQFLanguageServer:
                 return ref
         return None
 
+    def _format_display_path(self, def_uri: str | None, fpath: Path | None) -> str:
+        target = fpath if fpath is not None else (uri_to_path(def_uri) if def_uri else None)
+        if target is not None:
+            resolved = self._safe_resolve(target)
+            for root in self.workspace_roots:
+                resolved_root = self._safe_resolve(root)
+                try:
+                    return resolved.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    continue
+            return target.name
+        return def_uri or ""
+
+    def _resolve_global_defs(self, current_uri: str, low_name: str) -> list[tuple[str | None, GlobalVarDef]]:
+        """Collect and prioritize all known assignments for a global variable across the workspace."""
+        by_file: dict[str, list[tuple[str | None, GlobalVarDef]]] = {}
+
+        for d in self.config_registry.get_global_defs(low_name):
+            if d.file_path is not None:
+                resolved = self._safe_resolve(d.file_path)
+                def_uri = self._path_to_uri.get(resolved) or path_to_uri(resolved)
+                fkey = str(resolved)
+            else:
+                def_uri = None
+                fkey = ""
+            by_file.setdefault(fkey, []).append((def_uri, d))
+
+        for a_uri, a_res in self.analyses.items():
+            a_defs = a_res.global_defs.get(low_name)
+            if not a_defs:
+                continue
+            a_path = uri_to_path(a_uri)
+            fkey = str(self._safe_resolve(a_path)) if a_path is not None else a_uri
+            by_file[fkey] = [(a_uri, d) for d in a_defs]
+
+        results: list[tuple[str | None, GlobalVarDef]] = []
+        seen: set[tuple[str | None, int, int, str]] = set()
+        for entries in by_file.values():
+            for def_uri, d in entries:
+                dedup_key = (def_uri, d.line, d.col, d.kind)
+                if dedup_key not in seen:
+                    seen.add(dedup_key)
+                    results.append((def_uri, d))
+
+        def sort_key(item: tuple[str | None, GlobalVarDef]) -> tuple[int, int, int, int, str, int, int]:
+            def_uri, d = item
+            is_broadcast = 1 if d.kind == "publicVariable" else 0
+            is_cba = 0 if d.kind == "CBA_fnc_addSetting" else 1
+            fname = (
+                d.file_path.name.lower()
+                if d.file_path is not None
+                else (uri_to_path(def_uri).name.lower() if def_uri and uri_to_path(def_uri) else "")
+            )
+            is_init = (
+                0
+                if fname.startswith(("init", "xeh_preinit", "fn_preinit", "fn_init", "fnc_preinit", "fnc_init"))
+                else 1
+            )
+            is_current = 0 if def_uri == current_uri else 1
+            return (is_broadcast, is_cba, is_init, is_current, def_uri or "", d.line, d.col)
+
+        results.sort(key=sort_key)
+        return results
+
+    @staticmethod
+    def _global_assign_verb(d: GlobalVarDef) -> str:
+        if d.kind == "setVariable":
+            if d.namespace:
+                return f"Assigned via `{d.namespace} setVariable`"
+            return "Assigned via `setVariable`"
+        if d.kind == "CBA_fnc_addSetting":
+            return "Defined via `CBA_fnc_addSetting`"
+        if d.kind == "publicVariable":
+            return "Broadcast via `publicVariable`"
+        return "Assigned"
+
+    def _format_global_hover(
+        self, word: str, gdefs: list[tuple[str | None, GlobalVarDef]]
+    ) -> str:
+        primary_def = gdefs[0][1]
+        display_name = primary_def.name or word
+        badge = "Global Variable (CBA Setting)" if primary_def.kind == "CBA_fnc_addSetting" else "Global Variable"
+
+        inferred_type = compute_global_type([d for _, d in gdefs])
+        type_str = _format_type_set(inferred_type)
+
+        # Deduplicate display lines by (def_uri, line, kind)
+        loc_entries: list[tuple[str | None, GlobalVarDef]] = []
+        seen_locs: set[tuple[str | None, int, str]] = set()
+        for def_uri, d in gdefs:
+            lkey = (def_uri, d.line, d.kind)
+            if lkey not in seen_locs:
+                seen_locs.add(lkey)
+                loc_entries.append((def_uri, d))
+
+        def fmt_loc(def_uri: str | None, d: GlobalVarDef) -> str:
+            verb = self._global_assign_verb(d)
+            if def_uri:
+                disp = self._format_display_path(def_uri, d.file_path)
+                return f"{verb} in [{disp}:{d.line + 1}]({def_uri}#L{d.line + 1})"
+            return f"{verb} on line {d.line + 1}"
+
+        header = f"`{display_name}` — *{badge}*"
+        if len(loc_entries) == 1:
+            def_uri, d = loc_entries[0]
+            return f"{header}\n\n**Type:** `{type_str}` · {fmt_loc(def_uri, d)}"
+
+        max_show = 5
+        bullets = [f"- {fmt_loc(def_uri, d)}" for def_uri, d in loc_entries[:max_show]]
+        if len(loc_entries) > max_show:
+            bullets.append(f"- *...and {len(loc_entries) - max_show} more*")
+        return f"{header}\n\n**Type:** `{type_str}`\n\n**Assigned in:**\n" + "\n".join(bullets)
+
     def _hover(self, uri: str, line: int, char: int) -> dict[str, Any] | None:
         text = self.documents.get(uri)
         if text is None:
@@ -832,11 +993,21 @@ class SQFLanguageServer:
                 "range": hover_range,
             }
 
-        # 2. Built-in command or HEMTT wiki function
-        wiki_entry = self.wiki_db.lookup(word)
-        if wiki_entry is not None:
+        # 2. Built-in SQF command (suppressed in HEMTT compat mode)
+        wiki_cmd = self.wiki_db.get_command(word)
+        if wiki_cmd is not None:
+            if self.hemtt_compat:
+                return None
             return {
-                "contents": {"kind": "markdown", "value": wiki_entry.format_hover_markdown()},
+                "contents": {"kind": "markdown", "value": wiki_cmd.format_hover_markdown()},
+                "range": hover_range,
+            }
+
+        # 2b. BI / mod wiki function (kept in HEMTT compat mode)
+        wiki_fn = self.wiki_db.get_function(word)
+        if wiki_fn is not None:
+            return {
+                "contents": {"kind": "markdown", "value": wiki_fn.format_hover_markdown()},
                 "range": hover_range,
             }
 
@@ -851,6 +1022,8 @@ class SQFLanguageServer:
         # 4. Custom .hemtt command
         custom_cmd = self.config_registry.get_custom_command(word)
         if custom_cmd is not None:
+            if self.hemtt_compat:
+                return None
             return {
                 "contents": {"kind": "markdown", "value": custom_cmd.format_hover_markdown()},
                 "range": hover_range,
@@ -919,6 +1092,39 @@ class SQFLanguageServer:
                         "range": hover_range,
                     }
 
+        # 6. Global variable info (workspace & current file)
+        if not word.startswith("_"):
+            low = word.lower()
+            gdefs = self._resolve_global_defs(uri, low)
+            if gdefs:
+                return {
+                    "contents": {
+                        "kind": "markdown",
+                        "value": self._format_global_hover(word, gdefs),
+                    },
+                    "range": hover_range,
+                }
+            if low in MAGIC_GLOBAL_VARS:
+                m_type = MAGIC_GLOBAL_TYPES.get(low)
+                md_val = f"`{word}` — *SQF Magic Global Variable*"
+                if m_type:
+                    md_val += f"\n\n**Type:** `{_format_type_set(m_type)}`"
+                return {
+                    "contents": {
+                        "kind": "markdown",
+                        "value": md_val,
+                    },
+                    "range": hover_range,
+                }
+            if low in self.options.ignored_globals:
+                return {
+                    "contents": {
+                        "kind": "markdown",
+                        "value": f"`{word}` — *Global Variable (ignored via settings)*",
+                    },
+                    "range": hover_range,
+                }
+
         return None
 
     def _definition(self, uri: str, line: int, char: int) -> dict[str, Any] | None:
@@ -952,6 +1158,23 @@ class SQFLanguageServer:
                 d = ref.defn
                 return {
                     "uri": uri,
+                    "range": {
+                        "start": {"line": d.line, "character": d.col},
+                        "end": {"line": d.end_line, "character": d.end_col},
+                    },
+                }
+
+        if (
+            not word.startswith("_")
+            and self.wiki_db.lookup(word) is None
+            and self.config_registry.get_custom_command(word) is None
+        ):
+            gdefs = self._resolve_global_defs(uri, word.lower())
+            if gdefs:
+                target_uri, d = gdefs[0]
+                dest_uri = target_uri or (path_to_uri(d.file_path) if d.file_path else uri)
+                return {
+                    "uri": dest_uri,
                     "range": {
                         "start": {"line": d.line, "character": d.col},
                         "end": {"line": d.end_line, "character": d.end_col},
@@ -993,9 +1216,9 @@ class SQFLanguageServer:
                 entry["documentation"] = doc
             items.append(entry)
 
-        # 1. In-scope / file local variables
+        # 1. In-scope / file local variables (suppressed in HEMTT compat mode)
         analysis = self.analyses.get(uri)
-        if analysis:
+        if not self.hemtt_compat and analysis:
             for low, defs in analysis.local_defs.items():
                 if not prefix or low.startswith(prefix):
                     add_item(defs[0].name, 6, f"local ({defs[0].kind})", "0")
@@ -1003,26 +1226,27 @@ class SQFLanguageServer:
             return {"isIncomplete": False, "items": items[:100]}
 
         # 2. Prefix matches: SQF commands, custom functions, and wiki functions
-        cmd_prefix: list[tuple[str, Any]] = []
-        cmd_substr: list[tuple[str, Any]] = []
-        for low, cmd in self.wiki_db.commands.items():
-            if " " in low or not (low[0].isalpha() or low[0] == "_"):
-                continue
-            label = cmd.name.replace(" ", "_")
-            if not prefix or low.startswith(prefix):
-                cmd_prefix.append((low, label, cmd))
-            elif len(prefix) >= 2 and prefix in low:
-                cmd_substr.append((low, label, cmd))
+        cmd_prefix: list[tuple[str, str, Any]] = []
+        cmd_substr: list[tuple[str, str, Any]] = []
+        if not self.hemtt_compat:
+            for low, cmd in self.wiki_db.commands.items():
+                if " " in low or not (low[0].isalpha() or low[0] == "_"):
+                    continue
+                label = cmd.name.replace(" ", "_")
+                if not prefix or low.startswith(prefix):
+                    cmd_prefix.append((low, label, cmd))
+                elif len(prefix) >= 2 and prefix in low:
+                    cmd_substr.append((low, label, cmd))
 
-        for _, label, cmd in sorted(cmd_prefix, key=lambda x: x[0])[:200]:
-            sig = cmd.signatures[0]["signature"] if cmd.signatures else "SQF Command"
-            add_item(
-                label,
-                14,
-                sig,
-                "1",
-                cmd.desc[:240] if cmd.desc else "",
-            )
+            for _, label, cmd in sorted(cmd_prefix, key=lambda x: x[0])[:200]:
+                sig = cmd.signatures[0]["signature"] if cmd.signatures else "SQF Command"
+                add_item(
+                    label,
+                    14,
+                    sig,
+                    "1",
+                    cmd.desc[:240] if cmd.desc else "",
+                )
 
         custom_prefix = []
         custom_substr = []
@@ -1041,33 +1265,85 @@ class SQFLanguageServer:
                 fn.description or "",
             )
 
-        if len(prefix) >= 2:
-            fn_prefix = []
-            fn_substr = []
-            for low, fn in self.wiki_db.functions.items():
-                if (fn.package or "arma3").lower() not in self.wiki_db.enabled_packages:
-                    continue
-                if low.startswith(prefix):
-                    fn_prefix.append((low, fn))
-                elif prefix in low:
-                    fn_substr.append((low, fn))
+        # Workspace & current-file global variables
+        global_candidates: dict[str, str] = {}
+        if analysis:
+            for low, defs in analysis.global_defs.items():
+                if defs and not low.startswith("_"):
+                    global_candidates[low] = defs[0].name
+        for low, defs in self.config_registry.global_vars.items():
+            if defs and not low.startswith("_") and low not in global_candidates:
+                global_candidates[low] = defs[0].name
 
-            for _, fn in sorted(fn_prefix, key=lambda x: x[0])[:120]:
-                add_item(
-                    fn.name,
-                    3,
-                    f"Function ({fn.package})",
-                    "2",
-                    fn.desc[:240] if fn.desc else "",
+        global_prefix = [
+            (low, name)
+            for low, name in global_candidates.items()
+            if not prefix or low.startswith(prefix)
+        ]
+        for _, name in sorted(global_prefix, key=lambda x: x[0])[:100]:
+            add_item(name, 6, "Global variable", "2")
+
+        # Wiki functions (BI / CBA / ACE3 / ACRE2 / TFAR / ZEN) — match prefixes from the 1st character
+        # so VS Code keeps this completion provider active while typing e.g. `B` -> `BI` -> `BIS`.
+        fn_prefix: list[tuple[str, Any]] = []
+        fn_substr: list[tuple[str, Any]] = []
+        for low, fn in self.wiki_db.functions.items():
+            if (fn.package or "arma3").lower() not in self.wiki_db.enabled_packages:
+                continue
+            if not prefix or low.startswith(prefix):
+                fn_prefix.append((low, fn))
+            elif len(prefix) >= 2 and prefix in low:
+                fn_substr.append((low, fn))
+
+        fn_prefix.sort(key=lambda x: x[0])
+        if len(fn_prefix) > 120:
+            groups: dict[str, list[tuple[str, Any]]] = {}
+            for item in fn_prefix:
+                tag = item[0].split("_", 1)[0]
+                groups.setdefault(tag, []).append(item)
+            if len(groups) > 1:
+                tag_order = sorted(
+                    groups.keys(),
+                    key=lambda t: (0 if t == "bis" else 1, t),
                 )
-            for _, label, cmd in sorted(cmd_substr, key=lambda x: x[0])[:80]:
-                add_item(
-                    label,
-                    14,
-                    "SQF Command",
-                    "3",
-                    cmd.desc[:240] if cmd.desc else "",
-                )
+                fn_prefix_limited: list[tuple[str, Any]] = []
+                idx = 0
+                while len(fn_prefix_limited) < 120:
+                    added = False
+                    for t in tag_order:
+                        g = groups[t]
+                        if idx < len(g):
+                            fn_prefix_limited.append(g[idx])
+                            added = True
+                            if len(fn_prefix_limited) >= 120:
+                                break
+                    if not added:
+                        break
+                    idx += 1
+            else:
+                fn_prefix_limited = fn_prefix[:120]
+        else:
+            fn_prefix_limited = fn_prefix
+
+        for _, fn in fn_prefix_limited:
+            add_item(
+                fn.name,
+                3,
+                f"Function ({fn.package})",
+                "2",
+                fn.desc[:240] if fn.desc else "",
+            )
+
+        if len(prefix) >= 2:
+            if not self.hemtt_compat:
+                for _, label, cmd in sorted(cmd_substr, key=lambda x: x[0])[:80]:
+                    add_item(
+                        label,
+                        14,
+                        "SQF Command",
+                        "3",
+                        cmd.desc[:240] if cmd.desc else "",
+                    )
             for _, fn in sorted(custom_substr, key=lambda x: x[0])[:60]:
                 add_item(
                     fn.name,

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config_loader import ConfigRegistry
+from .config_loader import _CBA_SETTING_TYPES, ConfigRegistry, GlobalVarDef, compute_global_type
 from .lexer import SQFLexer, Token
 from .parser import (
     ArrayNode,
@@ -59,6 +59,10 @@ MAGIC_GLOBAL_VARS = {
     "thisfsm",
     "bis_fnc_initparams",
     "cba_missiontime",
+}
+
+MAGIC_GLOBAL_TYPES: dict[str, frozenset[str]] = {
+    "cba_missiontime": frozenset({"Number"}),
 }
 
 
@@ -118,6 +122,7 @@ class AnalysisResult:
     local_defs: dict[str, list[LocalVarDef]]
     macros: dict[str, MacroDef]
     var_refs: list[LocalVarRef] = field(default_factory=list)
+    global_defs: dict[str, list[GlobalVarDef]] = field(default_factory=dict)
 
 
 class _Scope:
@@ -275,6 +280,12 @@ class SQFAnalyzer:
         local_defs: dict[str, list[LocalVarDef]] = {}
         var_refs: list[LocalVarRef] = []
         file_globals: set[str] = set()
+        self._current_file_path: Path | None = file_path
+        self._current_file_key: Path | None = (
+            ConfigRegistry._file_key(file_path) if file_path is not None else None
+        )
+        self._file_globals: set[str] = file_globals
+        self._global_defs: dict[str, list[GlobalVarDef]] = {}
         self._collect_file_globals(parse_res.ast, file_globals)
         self._ace_action_blocks = self._collect_ace_action_blocks(parse_res.ast)
         self._hmo_method_blocks = self._collect_hashmap_object_blocks(parse_res.ast)
@@ -306,6 +317,7 @@ class SQFAnalyzer:
             local_defs=local_defs,
             macros=pp_res.macros,
             var_refs=var_refs,
+            global_defs=self._global_defs,
         )
 
     def _collect_ace_action_blocks(self, root: ProgramNode) -> set[int]:
@@ -427,12 +439,50 @@ class SQFAnalyzer:
                 out.add(self._unquote(node.operand.value).lower())
             self._collect_file_globals(node.operand, out)
         elif isinstance(node, BinaryNode):
-            if node.op.lower() == "setvariable" and isinstance(node.right, ArrayNode) and node.right.elements:
+            op_low = node.op.lower()
+            if op_low == "setvariable" and isinstance(node.right, ArrayNode) and node.right.elements:
                 first = node.right.elements[0]
+                if isinstance(first, LiteralNode) and first.kind == "STRING":
+                    out.add(self._unquote(first.value).lower())
+            elif (
+                op_low == "call"
+                and isinstance(node.right, IdentNode)
+                and node.right.name.lower() in {"cba_fnc_addsetting", "cba_settings_fnc_init"}
+                and isinstance(node.left, ArrayNode)
+                and node.left.elements
+            ):
+                first = node.left.elements[0]
                 if isinstance(first, LiteralNode) and first.kind == "STRING":
                     out.add(self._unquote(first.value).lower())
             self._collect_file_globals(node.left, out)
             self._collect_file_globals(node.right, out)
+
+    def _record_global_def(self, gdef: GlobalVarDef) -> None:
+        if not gdef.name:
+            return
+        self._global_defs.setdefault(gdef.name.lower(), []).append(gdef)
+
+    def _get_global_type(self, low: str) -> frozenset[str]:
+        if low in MAGIC_GLOBAL_TYPES:
+            return MAGIC_GLOBAL_TYPES[low]
+        defs: list[GlobalVarDef] = []
+        for d in self.config_registry.get_global_defs(low):
+            if (
+                self._current_file_key is not None
+                and d.file_path is not None
+                and ConfigRegistry._file_key(d.file_path) == self._current_file_key
+            ):
+                continue
+            defs.append(d)
+        local_file_defs = self._global_defs.get(low)
+        if local_file_defs:
+            defs.extend(local_file_defs)
+        if defs:
+            return compute_global_type(defs)
+        all_cfg_defs = self.config_registry.get_global_defs(low)
+        if all_cfg_defs:
+            return compute_global_type(all_cfg_defs)
+        return TYPE_ANY
 
     def _record_def(
         self,
@@ -529,6 +579,26 @@ class SQFAnalyzer:
                                 defn=existing, inferred_type=val_type, is_definition=False, out_of_scope=False,
                             )
                         )
+            else:
+                if self.wiki_db.get_command(target.name.lower()) is None:
+                    is_nil_val = (
+                        isinstance(node.value, IdentNode)
+                        and not node.value.is_local
+                        and node.value.name.lower() == "nil"
+                    )
+                    self._record_global_def(
+                        GlobalVarDef(
+                            name=target.name,
+                            file_path=self._current_file_path,
+                            line=target.line,
+                            col=target.col,
+                            end_line=target.end_line,
+                            end_col=target.end_col,
+                            kind="assign",
+                            inferred_type=val_type,
+                            is_nil=is_nil_val,
+                        )
+                    )
             return TYPE_ANY
 
         if isinstance(node, IdentNode):
@@ -581,6 +651,22 @@ class SQFAnalyzer:
                     if op_low == "isnil":
                         self._in_isnil_depth -= 1
                 return self._check_unary_types(node, frozenset({"Code"}), scope, opts, diagnostics)
+
+            if op_low == "publicvariable" and isinstance(node.operand, LiteralNode) and node.operand.kind == "STRING":
+                vname = self._unquote(node.operand.value)
+                if vname:
+                    self._record_global_def(
+                        GlobalVarDef(
+                            name=vname,
+                            file_path=self._current_file_path,
+                            line=node.operand.line,
+                            col=node.operand.col,
+                            end_line=node.operand.end_line,
+                            end_col=node.operand.end_col,
+                            kind="publicVariable",
+                            inferred_type=TYPE_ANY,
+                        )
+                    )
 
             opnd_type = self._visit_node(node.operand, scope, opts, diagnostics, local_defs, file_globals, var_refs)
             return self._check_unary_types(node, opnd_type, scope, opts, diagnostics)
@@ -669,6 +755,34 @@ class SQFAnalyzer:
             # Inline commands where right operand is a synchronous inline block
             if op_low in {"exitwith", "catch", ":", "select", "apply", "findif", "call", "try", "collect3denhistory"}:
                 left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+                if (
+                    op_low == "call"
+                    and isinstance(node.right, IdentNode)
+                    and node.right.name.lower() in {"cba_fnc_addsetting", "cba_settings_fnc_init"}
+                    and isinstance(node.left, ArrayNode)
+                    and node.left.elements
+                ):
+                    first = node.left.elements[0]
+                    if isinstance(first, LiteralNode) and first.kind == "STRING":
+                        vname = self._unquote(first.value)
+                        if vname:
+                            stype = TYPE_ANY
+                            if len(node.left.elements) >= 2:
+                                second = node.left.elements[1]
+                                if isinstance(second, LiteralNode) and second.kind == "STRING":
+                                    stype = _CBA_SETTING_TYPES.get(self._unquote(second.value).lower(), TYPE_ANY)
+                            self._record_global_def(
+                                GlobalVarDef(
+                                    name=vname,
+                                    file_path=self._current_file_path,
+                                    line=first.line,
+                                    col=first.col,
+                                    end_line=first.end_line,
+                                    end_col=first.end_col,
+                                    kind="CBA_fnc_addSetting",
+                                    inferred_type=stype,
+                                )
+                            )
                 if isinstance(node.right, BlockNode):
                     self._visit_block_with_env(
                         node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs, isolated=False
@@ -734,6 +848,42 @@ class SQFAnalyzer:
             # Handle `for [{_i = 0}, ...]` / `from` / `to` / `step` and all other binary ops
             left_t = self._visit_node(node.left, scope, opts, diagnostics, local_defs, file_globals, var_refs)
             right_t = self._visit_node(node.right, scope, opts, diagnostics, local_defs, file_globals, var_refs)
+            if (
+                op_low == "setvariable"
+                and isinstance(node.left, IdentNode)
+                and node.left.name.lower() in {"missionnamespace", "uinamespace", "profilenamespace", "localnamespace"}
+                and isinstance(node.right, ArrayNode)
+                and node.right.elements
+            ):
+                first = node.right.elements[0]
+                if isinstance(first, LiteralNode) and first.kind == "STRING":
+                    vname = self._unquote(first.value)
+                    if vname:
+                        val_node = node.right.elements[1] if len(node.right.elements) >= 2 else None
+                        val_type = (
+                            self._quick_node_type(val_node, scope)
+                            if val_node is not None
+                            else TYPE_ANY
+                        )
+                        is_nil_val = (
+                            isinstance(val_node, IdentNode)
+                            and not val_node.is_local
+                            and val_node.name.lower() == "nil"
+                        )
+                        self._record_global_def(
+                            GlobalVarDef(
+                                name=vname,
+                                file_path=self._current_file_path,
+                                line=first.line,
+                                col=first.col,
+                                end_line=first.end_line,
+                                end_col=first.end_col,
+                                kind="setVariable",
+                                inferred_type=val_type,
+                                namespace=node.left.name,
+                                is_nil=is_nil_val,
+                            )
+                        )
             return self._check_binary_types(node, left_t, right_t, scope, opts, diagnostics)
 
         return TYPE_ANY
@@ -1051,9 +1201,9 @@ class SQFAnalyzer:
         if self.config_registry.get_custom_command(low) is not None:
             return TYPE_ANY
         if low in MAGIC_GLOBAL_VARS or low in file_globals:
-            return TYPE_ANY
+            return self._get_global_type(low)
         if self.config_registry.is_workspace_global(low):
-            return TYPE_ANY
+            return self._get_global_type(low)
         if low in opts.ignored_globals:
             return TYPE_ANY
 
@@ -1191,6 +1341,12 @@ class SQFAnalyzer:
                 return frozenset(rets) if rets else TYPE_ANY
             if self.wiki_db.get_function(low) or self.config_registry.get_function(low):
                 return frozenset({"Code"})
+            if (
+                low in MAGIC_GLOBAL_VARS
+                or low in getattr(self, "_file_globals", ())
+                or self.config_registry.is_workspace_global(low)
+            ):
+                return self._get_global_type(low)
         elif isinstance(node, UnaryNode):
             cmd = self.wiki_db.get_command(node.op)
             if cmd:

@@ -1480,6 +1480,718 @@ hint str [_helmetCfg, _helmetCfg2, _trimmed, _awake, _num, _pos1, _pos2];
             self.assertEqual(cfg_by_uri.get(legacy_uri), [])
             self.assertEqual(len(cfg_by_uri.get(normal_uri, [])), 1)
 
+    def test_custom_function_live_updates_without_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "functions" / "utils").mkdir(parents=True)
+            (root / "addons" / "patrol" / "functions").mkdir(parents=True)
+
+            (root / "description.ext").write_text(
+                '''
+class CfgFunctions {
+    class DEMO {
+        class Utils {
+            file = "functions\\utils";
+            class greet {
+                description = "Config fallback greet.";
+            };
+            class later {
+                description = "Config fallback later.";
+            };
+        };
+    };
+};
+''',
+                encoding="utf-8",
+            )
+            greet_sqf = root / "functions" / "utils" / "fn_greet.sqf"
+            greet_sqf.write_text(
+                '/*\n * Author: Alice\n * Description: Original greet.\n * Arguments:\n *   0: Name <STRING>\n * Return Value:\n *   None\n */\nparams ["_name"];\nhint _name;\n',
+                encoding="utf-8",
+            )
+            # PREP function
+            (root / "addons" / "patrol" / "script_component.hpp").write_text(
+                "#define PREFIX mymod\n#define COMPONENT patrol\n",
+                encoding="utf-8",
+            )
+            (root / "addons" / "patrol" / "XEH_PREP.hpp").write_text(
+                "PREP(startPatrol);\n",
+                encoding="utf-8",
+            )
+            patrol_sqf = root / "addons" / "patrol" / "functions" / "fnc_startPatrol.sqf"
+            patrol_sqf.write_text(
+                '#include "..\\script_component.hpp"\n// Description: Initial patrol.\nparams ["_grp"];\n',
+                encoding="utf-8",
+            )
+            # SQF-assigned functions
+            helpers_sqf = root / "helpers.sqf"
+            helpers_sqf.write_text(
+                '/*\n * Description: Helper one.\n */\nDEMO_fnc_one = {\n    1\n};\n\n/*\n * Description: Helper two.\n */\nDEMO_fnc_two = {\n    2\n};\n',
+                encoding="utf-8",
+            )
+            caller_sqf = root / "caller.sqf"
+            caller_text = (
+                '["hi"] call DEMO_fnc_greet;\n'
+                'call DEMO_fnc_later;\n'
+                '[group player] call mymod_patrol_fnc_startPatrol;\n'
+                'call DEMO_fnc_one;\n'
+                'call DEMO_fnc_two;\n'
+            )
+            caller_sqf.write_text(caller_text, encoding="utf-8")
+
+            srv = SQFLanguageServer()
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"rootUri": root.as_uri()},
+            })
+            srv.handle_message({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+            caller_uri = caller_sqf.resolve().as_uri()
+            greet_uri = greet_sqf.resolve().as_uri()
+            patrol_uri = patrol_sqf.resolve().as_uri()
+            helpers_uri = helpers_sqf.resolve().as_uri()
+
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": caller_uri, "languageId": "sqf", "version": 1, "text": caller_text}},
+            })
+
+            # Initial hover checks (including PREP with leading #include and separate SQF function doc comments)
+            h_greet = srv._hover(caller_uri, 0, 15)
+            assert h_greet is not None
+            self.assertIn("Original greet.", h_greet["contents"]["value"])
+            self.assertIn("Alice", h_greet["contents"]["value"])
+
+            h_patrol = srv._hover(caller_uri, 2, 25)
+            assert h_patrol is not None
+            self.assertIn("Initial patrol.", h_patrol["contents"]["value"])
+
+            h_one = srv._hover(caller_uri, 3, 8)
+            h_two = srv._hover(caller_uri, 4, 8)
+            assert h_one is not None and h_two is not None
+            self.assertIn("Helper one.", h_one["contents"]["value"])
+            self.assertIn("Helper two.", h_two["contents"]["value"])
+            self.assertNotIn("Helper one.", h_two["contents"]["value"])
+
+            # 1. Edit fn_greet.sqf via didChange (unsaved) -> hover updates immediately!
+            updated_greet = (
+                '/*\n * Author: Bob\n * Description: Live updated greet.\n * Arguments:\n *   0: Target <OBJECT>\n * Return Value:\n *   Success <BOOLEAN>\n */\nparams ["_unit"];\ntrue\n'
+            )
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": greet_uri, "languageId": "sqf", "version": 1, "text": greet_sqf.read_text(encoding="utf-8")}},
+            })
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": greet_uri, "version": 2}, "contentChanges": [{"text": updated_greet}]},
+            })
+            h_greet2 = srv._hover(caller_uri, 0, 15)
+            assert h_greet2 is not None
+            self.assertIn("Live updated greet.", h_greet2["contents"]["value"])
+            self.assertIn("Bob", h_greet2["contents"]["value"])
+            self.assertIn("Success <BOOLEAN>", h_greet2["contents"]["value"])
+
+            # 2. Close fn_greet.sqf WITHOUT saving -> reverts to on-disk doc header!
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": greet_uri}},
+            })
+            h_greet_reverted = srv._hover(caller_uri, 0, 15)
+            assert h_greet_reverted is not None
+            self.assertIn("Original greet.", h_greet_reverted["contents"]["value"])
+            self.assertNotIn("Live updated greet.", h_greet_reverted["contents"]["value"])
+
+            # 3. External edit on disk via didChangeWatchedFiles -> updates immediately!
+            disk_updated = '// Description: Updated externally on disk.\nparams ["_name"];\n'
+            greet_sqf.write_text(disk_updated, encoding="utf-8")
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
+                "params": {"changes": [{"uri": greet_uri, "type": 2}]},
+            })
+            h_greet_disk = srv._hover(caller_uri, 0, 15)
+            assert h_greet_disk is not None
+            self.assertIn("Updated externally on disk.", h_greet_disk["contents"]["value"])
+
+            # 4. Edit PREP function file via didSave -> updates immediately!
+            new_patrol = '#include "..\\script_component.hpp"\n// Description: Updated patrol logic.\nparams ["_grp"];\n'
+            patrol_sqf.write_text(new_patrol, encoding="utf-8")
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didSave",
+                "params": {"textDocument": {"uri": patrol_uri}, "text": new_patrol},
+            })
+            h_patrol2 = srv._hover(caller_uri, 2, 25)
+            assert h_patrol2 is not None
+            self.assertIn("Updated patrol logic.", h_patrol2["contents"]["value"])
+
+            # 5. Previously missing CfgFunctions .sqf file created later -> resolves file & doc, and deleting reverts
+            h_later_missing = srv._hover(caller_uri, 1, 8)
+            assert h_later_missing is not None
+            self.assertIn("Config fallback later.", h_later_missing["contents"]["value"])
+            self.assertIn("Declared in [description.ext]", h_later_missing["contents"]["value"])
+
+            later_sqf = root / "functions" / "utils" / "fn_later.sqf"
+            later_sqf.write_text("// Description: Created later!\ntrue\n", encoding="utf-8")
+            later_uri = later_sqf.resolve().as_uri()
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
+                "params": {"changes": [{"uri": later_uri, "type": 1}]},
+            })
+            h_later_created = srv._hover(caller_uri, 1, 8)
+            assert h_later_created is not None
+            self.assertIn("Created later!", h_later_created["contents"]["value"])
+            self.assertIn("Defined in [fn_later.sqf]", h_later_created["contents"]["value"])
+            defn_later = srv._definition(caller_uri, 1, 8)
+            assert defn_later is not None
+            self.assertEqual(defn_later["uri"], later_uri)
+
+            later_sqf.unlink()
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
+                "params": {"changes": [{"uri": later_uri, "type": 3}]},
+            })
+            h_later_deleted = srv._hover(caller_uri, 1, 8)
+            assert h_later_deleted is not None
+            self.assertIn("Config fallback later.", h_later_deleted["contents"]["value"])
+            self.assertIn("Declared in [description.ext]", h_later_deleted["contents"]["value"])
+
+            # 6. SQF-assigned function moved down & doc edited -> hover & definition line update accurately
+            moved_helpers = (
+                '\n\n/*\n * Description: Helper one.\n */\nDEMO_fnc_one = {\n    1\n};\n\n\n\n/*\n * Description: Helper two v2.\n */\nDEMO_fnc_two = {\n    2\n};\n'
+            )
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": helpers_uri, "languageId": "sqf", "version": 1, "text": moved_helpers}},
+            })
+            h_two2 = srv._hover(caller_uri, 4, 8)
+            assert h_two2 is not None
+            self.assertIn("Helper two v2.", h_two2["contents"]["value"])
+            defn_two = srv._definition(caller_uri, 4, 8)
+            assert defn_two is not None
+            self.assertEqual(defn_two["uri"], helpers_uri)
+            self.assertEqual(defn_two["range"]["start"]["line"], 14)
+
+    def test_global_variable_hover_definition_and_live_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+
+            init_sqf = root / "init.sqf"
+            init_text = (
+                'MISSION_PHASE = 1;\n'
+                'missionNamespace setVariable ["SHARED_LABEL", "Alpha"];\n'
+                'GAME_SCORE = 0;\n'
+            )
+            init_sqf.write_text(init_text, encoding="utf-8")
+
+            update_sqf = root / "scripts" / "update.sqf"
+            update_sqf.write_text(
+                'if (isServer) then { GAME_SCORE = 10; };\n'
+                'publicVariable "GAME_SCORE";\n',
+                encoding="utf-8",
+            )
+
+            preinit_sqf = root / "XEH_preInit.sqf"
+            preinit_sqf.write_text(
+                '[\n'
+                '    "my_mod_enabled",\n'
+                '    "CHECKBOX",\n'
+                '    ["Enable", "Enables feature"],\n'
+                '    "My Mod",\n'
+                '    true\n'
+                '] call CBA_fnc_addSetting;\n',
+                encoding="utf-8",
+            )
+
+            worker_sqf = root / "scripts" / "worker.sqf"
+            worker_text = (
+                'hint str MISSION_PHASE;\n'
+                'hint SHARED_LABEL;\n'
+                'hint str GAME_SCORE;\n'
+                'if (my_mod_enabled) then { hint str CBA_missionTime; };\n'
+                'hint str myEdenObj;\n'
+                'hint str UNDECLARED_GLOBAL;\n'
+            )
+            worker_sqf.write_text(worker_text, encoding="utf-8")
+
+            srv = SQFLanguageServer()
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "rootUri": root.as_uri(),
+                    "initializationOptions": {"settings": {"ignoredGlobals": ["myEdenObj"]}},
+                },
+            })
+            srv.handle_message({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+            init_uri = init_sqf.resolve().as_uri()
+            worker_uri = worker_sqf.resolve().as_uri()
+            preinit_uri = preinit_sqf.resolve().as_uri()
+
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": worker_uri, "languageId": "sqf", "version": 1, "text": worker_text}},
+            })
+
+            # 1. Cross-file direct global assignment hover & definition
+            h_phase = srv._hover(worker_uri, 0, 12)
+            assert h_phase is not None
+            val_phase = h_phase["contents"]["value"]
+            self.assertIn("`MISSION_PHASE`", val_phase)
+            self.assertIn("Global Variable", val_phase)
+            self.assertIn("`Number`", val_phase)
+            self.assertIn(f"[init.sqf:1]({init_uri}#L1)", val_phase)
+
+            d_phase = srv._definition(worker_uri, 0, 12)
+            assert d_phase is not None
+            self.assertEqual(d_phase["uri"], init_uri)
+            self.assertEqual(d_phase["range"]["start"]["line"], 0)
+            self.assertEqual(d_phase["range"]["start"]["character"], 0)
+
+            # 2. missionNamespace setVariable hover & definition
+            h_label = srv._hover(worker_uri, 1, 8)
+            assert h_label is not None
+            val_label = h_label["contents"]["value"]
+            self.assertIn("`SHARED_LABEL`", val_label)
+            self.assertIn("`String`", val_label)
+            self.assertIn("missionNamespace setVariable", val_label)
+            self.assertIn(f"[init.sqf:2]({init_uri}#L2)", val_label)
+
+            d_label = srv._definition(worker_uri, 1, 8)
+            assert d_label is not None
+            self.assertEqual(d_label["uri"], init_uri)
+            self.assertEqual(d_label["range"]["start"]["line"], 1)
+
+            # 3. Multiple assignments + publicVariable: type stays Number, init.sqf is primary definition
+            h_score = srv._hover(worker_uri, 2, 12)
+            assert h_score is not None
+            val_score = h_score["contents"]["value"]
+            self.assertIn("`GAME_SCORE`", val_score)
+            self.assertIn("`Number`", val_score)
+            self.assertIn("init.sqf:3", val_score)
+            self.assertIn("scripts/update.sqf:1", val_score)
+            self.assertIn("publicVariable", val_score)
+
+            d_score = srv._definition(worker_uri, 2, 12)
+            assert d_score is not None
+            self.assertEqual(d_score["uri"], init_uri)
+            self.assertEqual(d_score["range"]["start"]["line"], 2)
+
+            # 4. CBA_fnc_addSetting global hover & definition
+            h_cba = srv._hover(worker_uri, 3, 8)
+            assert h_cba is not None
+            val_cba = h_cba["contents"]["value"]
+            self.assertIn("Global Variable (CBA Setting)", val_cba)
+            self.assertIn("`Boolean`", val_cba)
+            self.assertIn(f"[XEH_preInit.sqf:2]({preinit_uri}#L2)", val_cba)
+
+            d_cba = srv._definition(worker_uri, 3, 8)
+            assert d_cba is not None
+            self.assertEqual(d_cba["uri"], preinit_uri)
+            self.assertEqual(d_cba["range"]["start"]["line"], 1)
+
+            # 5. Magic global & ignored global hover; undeclared global returns None
+            h_magic = srv._hover(worker_uri, 3, 40)
+            assert h_magic is not None
+            self.assertIn("Magic Global Variable", h_magic["contents"]["value"])
+
+            h_ignored = srv._hover(worker_uri, 4, 12)
+            assert h_ignored is not None
+            self.assertIn("ignored via settings", h_ignored["contents"]["value"])
+
+            self.assertIsNone(srv._hover(worker_uri, 5, 12))
+            self.assertIsNone(srv._definition(worker_uri, 5, 12))
+
+            # 6. Live update to init.sqf moves & retypes MISSION_PHASE -> hover & definition update immediately
+            new_init = '\n\n\nMISSION_PHASE = "two";\n'
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": init_uri, "languageId": "sqf", "version": 1, "text": init_text}},
+            })
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": init_uri, "version": 2}, "contentChanges": [{"text": new_init}]},
+            })
+            h_phase2 = srv._hover(worker_uri, 0, 12)
+            assert h_phase2 is not None
+            self.assertIn("`String`", h_phase2["contents"]["value"])
+            self.assertIn(f"[init.sqf:4]({init_uri}#L4)", h_phase2["contents"]["value"])
+            d_phase2 = srv._definition(worker_uri, 0, 12)
+            assert d_phase2 is not None
+            self.assertEqual(d_phase2["range"]["start"]["line"], 3)
+
+            # 7. Completion includes workspace global variables
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": worker_uri, "version": 2}, "contentChanges": [{"text": worker_text + "MISS"}]},
+            })
+            comp = srv._completion(worker_uri, 6, 4)
+            labels = [it["label"] for it in comp["items"]]
+            self.assertIn("MISSION_PHASE", labels)
+
+    def test_standalone_file_global_hover_and_definition(self) -> None:
+        srv = SQFLanguageServer()
+        uri = "file:///tmp/standalone_globals.sqf"
+        code = (
+            'MY_ITEMS = [1, 2, 3];\n'
+            'hint str MY_ITEMS;\n'
+        )
+        srv.handle_message({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "sqf", "version": 1, "text": code}},
+        })
+        h = srv._hover(uri, 1, 12)
+        assert h is not None
+        self.assertIn("`MY_ITEMS`", h["contents"]["value"])
+        self.assertIn("Global Variable", h["contents"]["value"])
+        self.assertIn("`Array`", h["contents"]["value"])
+        self.assertIn(":1]", h["contents"]["value"])
+
+        d = srv._definition(uri, 1, 12)
+        assert d is not None
+        self.assertEqual(d["uri"], uri)
+        self.assertEqual(d["range"]["start"]["line"], 0)
+        self.assertEqual(d["range"]["start"]["character"], 0)
+
+    def test_global_variable_type_checking_same_file_and_cross_file(self) -> None:
+        # 1. Same-file global type checking, propagation to locals, tuple checks, nil resets, unions, dynamic fallback
+        bad_cases = [
+            "MY_NUM = 5;\nhint MY_NUM;\n",
+            "MY_NUM = 5;\nprivate _x = MY_NUM;\nhint _x;\n",
+            "MY_NUM = 5;\nprivate _v = createVehicle [MY_NUM, player];\nhint str _v;\n",
+            'MY_STR = "hello";\nif (MY_STR) then { hint "x"; };\n',
+            "MY_OBJ = nil;\nMY_OBJ = player;\nhint MY_OBJ;\n",
+            'MY_UNION = 5;\nMY_UNION = "five";\nprivate _a = alive MY_UNION;\nhint str _a;\n',
+            "hint CBA_missionTime;\n",
+        ]
+        for code in bad_cases:
+            res = self._analyze(code)
+            lnt008 = [d for d in res.diagnostics if d.code == "LNT008"]
+            self.assertGreater(len(lnt008), 0, f"Expected LNT008 for:\n{code}\ngot: {res.diagnostics}")
+
+        good_cases = [
+            "MY_NUM = 5;\nprivate _n = MY_NUM + 1;\nhint str _n;\n",
+            "MY_OBJ = nil;\nMY_OBJ = player;\nif (alive MY_OBJ) then { hint name MY_OBJ; };\n",
+            'MY_UNION = 5;\nMY_UNION = "five";\nhint MY_UNION;\nprivate _n = MY_UNION + 1;\nhint str _n;\n',
+            "MY_DYN = 5;\nMY_DYN = _this;\nhint MY_DYN;\n",
+            'SHARED_NS = 42;\nuiNamespace setVariable ["SHARED_NS", displayNull];\nprivate _n = SHARED_NS + 1;\nhint str _n;\n',
+            "private _dt = CBA_missionTime + 1;\nhint str _dt;\n",
+        ]
+        for code in good_cases:
+            res = self._analyze(code)
+            self.assertEqual(res.diagnostics, [], f"Unexpected diagnostics for:\n{code}\ngot: {res.diagnostics}")
+
+        # 2. Cross-file AST-inferred global types (even when consumer file sorts before initializer file)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            consumer = root / "a_consumer.sqf"
+            initializer = root / "z_init.sqf"
+
+            consumer.write_text(
+                'private _units = units MY_GROUP;\n'
+                'hint MY_GROUP;\n'
+                'if (MY_COUNT) then { hint "bad"; };\n'
+                'private _badCba = my_flag + 1;\n'
+                'hint str [_units, _badCba];\n',
+                encoding="utf-8",
+            )
+            initializer.write_text(
+                'MY_GROUP = [[0, 0, 0], west, 5] call BIS_fnc_spawnGroup;\n'
+                'MY_COUNT = count allPlayers;\n'
+                '["my_flag", "CHECKBOX", ["Flag", "desc"], "Cat", true] call CBA_fnc_addSetting;\n',
+                encoding="utf-8",
+            )
+
+            srv = SQFLanguageServer()
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"rootUri": root.as_uri()},
+            })
+            init_msgs = srv.handle_message({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            by_uri = {m["params"]["uri"]: m["params"]["diagnostics"] for m in init_msgs}
+            cons_uri = consumer.resolve().as_uri()
+            init_uri = initializer.resolve().as_uri()
+
+            self.assertEqual(by_uri[init_uri], [])
+            cons_lnt008 = [d for d in by_uri[cons_uri] if d["code"] == "LNT008"]
+            self.assertEqual(len(cons_lnt008), 3, cons_lnt008)
+            msgs_text = " | ".join(d["message"] for d in cons_lnt008)
+            self.assertIn("Group", msgs_text)
+            self.assertIn("Number", msgs_text)
+            self.assertIn("Boolean", msgs_text)
+
+            # Live change in z_init.sqf: changing MY_COUNT to Boolean clears the `if (MY_COUNT)` type error on save
+            updated_init = (
+                'MY_GROUP = [[0, 0, 0], west, 5] call BIS_fnc_spawnGroup;\n'
+                'MY_COUNT = alive player;\n'
+                '["my_flag", "CHECKBOX", ["Flag", "desc"], "Cat", true] call CBA_fnc_addSetting;\n'
+            )
+            initializer.write_text(updated_init, encoding="utf-8")
+            srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": init_uri, "languageId": "sqf", "version": 1, "text": updated_init}},
+            })
+            save_msgs = srv.handle_message({
+                "jsonrpc": "2.0", "method": "textDocument/didSave",
+                "params": {"textDocument": {"uri": init_uri}, "text": updated_init},
+            })
+            save_by_uri = {m["params"]["uri"]: m["params"]["diagnostics"] for m in save_msgs}
+            cons_lnt008_after = [d for d in save_by_uri.get(cons_uri, []) if d["code"] == "LNT008"]
+            self.assertEqual(len(cons_lnt008_after), 2, cons_lnt008_after)
+            # Only lines 1 (hint MY_GROUP) and 3 (my_flag + 1) remain; line 2 (if MY_COUNT) is now clean
+            self.assertEqual(sorted(d["range"]["start"]["line"] for d in cons_lnt008_after), [1, 3])
+
+
+class HemttCompatibilityTests(unittest.TestCase):
+    def test_hemtt_compat_hover_completion_semantic_tokens_and_definition(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "functions").mkdir()
+            (root / ".hemtt" / "commands").mkdir(parents=True)
+            (root / "description.ext").write_text(
+                'class CfgFunctions {\n'
+                '    class MY {\n'
+                '        class Utils {\n'
+                '            file = "functions";\n'
+                '            class helper {};\n'
+                '        };\n'
+                '    };\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            helper_fn = root / "functions" / "fn_helper.sqf"
+            helper_fn.write_text(
+                '/*\n'
+                ' * Author: Test\n'
+                ' * Description: Custom workspace helper\n'
+                ' */\n'
+                'params ["_x"];\n'
+                '_x\n',
+                encoding="utf-8",
+            )
+            (root / ".hemtt" / "commands" / "bananize.yml").write_text(
+                'name: bananize\n'
+                'description: Turns an object into a banana\n'
+                'syntax:\n'
+                '  - call: "bananize object"\n',
+                encoding="utf-8",
+            )
+
+            script_path = root / "test.sqf"
+            code = (
+                '#define MY_MACRO 42\n'
+                'MY_GLOBAL = 123;\n'
+                'private _myLocal = "hello";\n'
+                'hint _myLocal;\n'
+                'private _grp = [[0, 0, 0], west, 5] call BIS_fnc_spawnGroup;\n'
+                'private _v = bananize player;\n'
+                'private _r = [_myLocal] call MY_fnc_helper;\n'
+                'private _m = MY_MACRO;\n'
+                'player addEventHandler ["Killed", {}];\n'
+                'private _g = MY_GLOBAL;\n'
+                'private _bad = _undefinedVar;\n'
+                'createV\n'
+                'BIS_fnc_spawn\n'
+                'CBA_fnc_addPer\n'
+                'MY_fnc_\n'
+                'helper\n'
+                'MY_GL\n'
+                '_my\n'
+            )
+            script_path.write_text(code, encoding="utf-8")
+            uri = script_path.resolve().as_uri()
+
+            srv = SQFLanguageServer()
+            srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "rootUri": root.as_uri(),
+                    "initializationOptions": {
+                        "settings": {
+                            "hemttCompatibility": "auto",
+                            "hemttCompatibilityActive": True,
+                        }
+                    },
+                },
+            })
+            srv.handle_message({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            open_msgs = srv.handle_message({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "sqf", "version": 1, "text": code}},
+            })
+
+            # Linting diagnostics still work in HEMTT compatibility mode
+            diag_codes = [d["code"] for m in open_msgs for d in m["params"]["diagnostics"]]
+            self.assertIn("LNT001", diag_codes)
+
+            # Hover: overlapping built-in SQF commands and .hemtt commands are suppressed
+            self.assertIsNone(srv._hover(uri, 3, 1))   # hint (SQF command)
+            self.assertIsNone(srv._hover(uri, 5, 16))  # bananize (.hemtt custom command)
+            self.assertIsNone(srv._hover(uri, 5, 25))  # player (SQF command)
+
+            # Hover: BI / mod wiki functions remain active in HEMTT compatibility mode
+            h_bis = srv._hover(uri, 4, 44)  # BIS_fnc_spawnGroup (wiki function)
+            self.assertIsNotNone(h_bis)
+            assert h_bis is not None
+            self.assertIn("BIS_fnc_spawnGroup", h_bis["contents"]["value"])
+
+            # Hover: SQF Linter unique hovers remain active
+            h_local = srv._hover(uri, 3, 7)  # _myLocal
+            self.assertIsNotNone(h_local)
+            assert h_local is not None
+            self.assertIn("`String`", h_local["contents"]["value"])
+
+            h_custom = srv._hover(uri, 6, 32)  # MY_fnc_helper
+            self.assertIsNotNone(h_custom)
+            assert h_custom is not None
+            self.assertIn("MY_fnc_helper", h_custom["contents"]["value"])
+
+            h_macro = srv._hover(uri, 7, 15)  # MY_MACRO
+            self.assertIsNotNone(h_macro)
+            assert h_macro is not None
+            self.assertIn("Macro `MY_MACRO`", h_macro["contents"]["value"])
+
+            h_ev = srv._hover(uri, 8, 26)  # "Killed" event handler
+            self.assertIsNotNone(h_ev)
+            assert h_ev is not None
+            self.assertIn("Event Handler", h_ev["contents"]["value"])
+
+            h_global = srv._hover(uri, 9, 15)  # MY_GLOBAL
+            self.assertIsNotNone(h_global)
+            assert h_global is not None
+            self.assertIn("Global Variable", h_global["contents"]["value"])
+            self.assertIn("`Number`", h_global["contents"]["value"])
+
+            # Completion: built-in SQF commands and local variables are suppressed
+            comp_cmd = srv._completion(uri, 11, 7)  # prefix 'createv'
+            cmd_labels = [it["label"].lower() for it in comp_cmd["items"]]
+            self.assertNotIn("createvehicle", cmd_labels)
+
+            comp_local = srv._completion(uri, 17, 3)  # prefix '_my'
+            self.assertEqual(comp_local["items"], [])
+
+            # Completion: BI/mod wiki functions, custom workspace functions, and globals remain
+            comp_bis = srv._completion(uri, 12, 13)  # prefix 'bis_fnc_spawn'
+            self.assertIn("bis_fnc_spawngroup", [it["label"].lower() for it in comp_bis["items"]])
+
+            comp_cba = srv._completion(uri, 13, 14)  # prefix 'cba_fnc_addper'
+            self.assertIn("cba_fnc_addperframehandler", [it["label"].lower() for it in comp_cba["items"]])
+
+            comp_custom_prefix = srv._completion(uri, 14, 7)  # prefix 'my_fnc_'
+            self.assertIn("MY_fnc_helper", [it["label"] for it in comp_custom_prefix["items"]])
+
+            comp_custom_substr = srv._completion(uri, 15, 6)  # substring 'helper'
+            self.assertIn("MY_fnc_helper", [it["label"] for it in comp_custom_substr["items"]])
+
+            comp_global = srv._completion(uri, 16, 5)  # prefix 'my_gl'
+            self.assertIn("MY_GLOBAL", [it["label"] for it in comp_global["items"]])
+
+            # Semantic tokens stay active in HEMTT compatibility mode
+            self.assertTrue(len(srv._semantic_tokens(uri)["data"]) > 0)
+
+            # Go to Definition remains active
+            def_fn = srv._definition(uri, 6, 32)  # MY_fnc_helper
+            self.assertIsNotNone(def_fn)
+            assert def_fn is not None
+            self.assertEqual(def_fn["uri"], helper_fn.resolve().as_uri())
+
+            def_local = srv._definition(uri, 3, 7)  # _myLocal
+            self.assertIsNotNone(def_local)
+            assert def_local is not None
+            self.assertEqual(def_local["range"]["start"]["line"], 2)
+
+            def_global = srv._definition(uri, 9, 15)  # MY_GLOBAL
+            self.assertIsNotNone(def_global)
+            assert def_global is not None
+            self.assertEqual(def_global["range"]["start"]["line"], 1)
+
+            # Disabling HEMTT compatibility via workspace/didChangeConfiguration restores everything
+            srv.handle_message({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeConfiguration",
+                "params": {"settings": {"hemttCompatibility": "off", "hemttCompatibilityActive": False}},
+            })
+            self.assertIsNotNone(srv._hover(uri, 3, 1))   # hint restored
+            self.assertIsNotNone(srv._hover(uri, 5, 16))  # bananize restored
+            self.assertIn("createvehicle", [it["label"].lower() for it in srv._completion(uri, 11, 7)["items"]])
+            self.assertIn("_myLocal", [it["label"] for it in srv._completion(uri, 17, 3)["items"]])
+            self.assertTrue(len(srv._semantic_tokens(uri)["data"]) > 0)
+
+            # Direct string mode "on" without hemttCompatibilityActive also activates compatibility
+            srv.handle_message({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeConfiguration",
+                "params": {"settings": {"hemttCompatibility": "on"}},
+            })
+            self.assertIsNone(srv._hover(uri, 3, 1))
+            self.assertEqual(srv._completion(uri, 17, 3)["items"], [])
+            self.assertTrue(len(srv._semantic_tokens(uri)["data"]) > 0)
+
+    def test_wiki_function_completion_without_trailing_underscore(self) -> None:
+        srv = SQFLanguageServer()
+        srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeConfiguration",
+            "params": {"settings": {"hemttCompatibility": "on"}},
+        })
+        uri = "file:///tmp/mod_prefix_comp.sqf"
+        lines = [
+            "B",
+            "BI",
+            "BIS",
+            "C",
+            "CBA",
+            "A",
+            "AC",
+            "ACE",
+            "ACR",
+            "T",
+            "TFAR",
+            "Z",
+            "ZEN",
+        ]
+        srv.handle_message({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "sqf",
+                    "version": 1,
+                    "text": "\n".join(lines) + "\n",
+                }
+            },
+        })
+
+        expected_prefixes = [
+            (0, "bis_fnc_"),   # B -> includes BIS_fnc_* (not starved by BIN_fnc_* or empty!)
+            (1, "bis_fnc_"),   # BI -> includes BIS_fnc_*
+            (2, "bis_fnc_"),   # BIS -> includes BIS_fnc_*
+            (3, "cba_"),       # C -> includes CBA_*
+            (4, "cba_fnc_"),   # CBA -> includes CBA_fnc_*
+            (5, "ace_"),       # A -> includes ace_*
+            (5, "acre_"),      # A -> also includes acre_*
+            (6, "ace_"),       # AC -> includes ace_*
+            (6, "acre_"),      # AC -> also includes acre_*
+            (7, "ace_"),       # ACE -> includes ace_*
+            (8, "acre_"),      # ACR -> includes acre_*
+            (9, "tfar_"),      # T -> includes TFAR_*
+            (10, "tfar_fnc_"), # TFAR -> includes TFAR_fnc_*
+            (11, "zen_"),      # Z -> includes zen_*
+            (12, "zen_"),      # ZEN -> includes zen_*
+        ]
+        for line_idx, expected_prefix in expected_prefixes:
+            col = len(lines[line_idx])
+            comp = srv._completion(uri, line_idx, col)
+            self.assertTrue(comp["isIncomplete"], f"line {lines[line_idx]!r} should be incomplete")
+            labels = [it["label"].lower() for it in comp["items"]]
+            self.assertTrue(
+                any(lbl.startswith(expected_prefix) for lbl in labels),
+                f"Expected prefix {expected_prefix!r} when typing {lines[line_idx]!r}, got {labels[:10]}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

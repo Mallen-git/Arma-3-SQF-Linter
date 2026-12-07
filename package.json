@@ -2,7 +2,7 @@
   "name": "arma-3-sqf-linter",
   "displayName": "Arma 3 - SQF Linter",
   "description": "Real-time Arma 3 SQF linter, type/scope/syntax checker, custom CfgFunctions/PREP resolver, and wiki hover documentation.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "Mallen",
   "license": "GPL-3.0",
   "repository": {
@@ -146,6 +146,17 @@
           "items": { "type": "string" },
           "default": ["cba_settings.sqf"],
           "description": "List of SQF filenames or glob patterns (e.g. 'cba_settings.sqf', 'legacy/*.sqf') to ignore from linting diagnostics."
+        },
+        "sqfLinter.hemttCompatibility": {
+          "type": "string",
+          "enum": ["auto", "on", "off"],
+          "enumDescriptions": [
+            "Automatically enable compatibility mode when the HEMTT extension (BrettMayson.hemtt) is installed.",
+            "Always suppress overlapping built-in SQF command / .hemtt command hover cards and built-in command & local-variable autocomplete entries.",
+            "Disable HEMTT compatibility mode and enable all SQF Linter hover and autocomplete features."
+          ],
+          "default": "auto",
+          "description": "Compatibility mode for the HEMTT VS Code extension (BrettMayson.hemtt). Suppresses SQF Linter's overlapping built-in SQF command and .hemtt command hover cards as well as built-in SQF command and local-variable autocomplete entries, while keeping linting, syntax/semantic highlighting, Go to Definition, variable type hovers, and BI/mod/custom function hovers & completions."
         }
       }
     }

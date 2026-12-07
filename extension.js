@@ -204,8 +204,21 @@ class LspClient {
   }
 }
 
+const HEMTT_EXTENSION_ID = 'BrettMayson.hemtt';
+
+function isHemttInstalled() {
+  return Boolean(vscode.extensions.getExtension(HEMTT_EXTENSION_ID));
+}
+
+function resolveHemttCompatibility(mode) {
+  if (mode === 'on') return true;
+  if (mode === 'off') return false;
+  return isHemttInstalled();
+}
+
 function getSettings() {
   const cfg = vscode.workspace.getConfiguration('sqfLinter');
+  const hemttCompatibility = cfg.get('hemttCompatibility', 'auto');
   return {
     pythonPath: cfg.get('pythonPath', 'python3'),
     enabledMods: cfg.get('enabledMods', { cba: true, ace: true, acre: true, tfar: true, zen: true }),
@@ -216,6 +229,8 @@ function getSettings() {
     checkUnusedLocals: cfg.get('checkUnusedLocals', false),
     ignoredGlobals: cfg.get('ignoredGlobals', []),
     ignoredFiles: cfg.get('ignoredFiles', ['cba_settings.sqf']),
+    hemttCompatibility,
+    hemttCompatibilityActive: resolveHemttCompatibility(hemttCompatibility),
   };
 }
 
@@ -263,12 +278,24 @@ async function activate(context) {
 
   const flushPendingChange = (doc) => {
     const key = doc.uri.toString();
-    if (changeTimers.has(key)) {
-      clearTimeout(changeTimers.get(key));
+    const pending = changeTimers.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
       changeTimers.delete(key);
       client.sendNotification('textDocument/didChange', {
         textDocument: { uri: key, version: doc.version },
         contentChanges: [{ text: doc.getText() }],
+      });
+    }
+  };
+
+  const flushAllPendingChanges = () => {
+    for (const [key, pending] of Array.from(changeTimers.entries())) {
+      clearTimeout(pending.timer);
+      changeTimers.delete(key);
+      client.sendNotification('textDocument/didChange', {
+        textDocument: { uri: key, version: pending.doc.version },
+        contentChanges: [{ text: pending.doc.getText() }],
       });
     }
   };
@@ -288,6 +315,18 @@ async function activate(context) {
     []
   );
 
+  let lastHemttCompatActive = settings.hemttCompatibilityActive;
+
+  const logHemttCompatStatus = (curSettings) => {
+    const installed = isHemttInstalled();
+    const state = curSettings.hemttCompatibilityActive ? 'active' : 'inactive';
+    outputChannel.appendLine(
+      `HEMTT compatibility mode: ${state} (setting=${curSettings.hemttCompatibility}, ${HEMTT_EXTENSION_ID} ${installed ? 'detected' : 'not detected'})`
+    );
+  };
+
+  logHemttCompatStatus(settings);
+
   context.subscriptions.push(
     diagnostics,
     outputChannel,
@@ -297,30 +336,30 @@ async function activate(context) {
       const doc = e.document;
       if (doc.languageId !== 'sqf') return;
       const key = doc.uri.toString();
-      if (changeTimers.has(key)) {
-        clearTimeout(changeTimers.get(key));
+      const existing = changeTimers.get(key);
+      if (existing) {
+        clearTimeout(existing.timer);
       }
-      changeTimers.set(
-        key,
-        setTimeout(() => {
-          changeTimers.delete(key);
-          client.sendNotification('textDocument/didChange', {
-            textDocument: { uri: key, version: doc.version },
-            contentChanges: [{ text: doc.getText() }],
-          });
-        }, 180)
-      );
+      const timer = setTimeout(() => {
+        changeTimers.delete(key);
+        client.sendNotification('textDocument/didChange', {
+          textDocument: { uri: key, version: doc.version },
+          contentChanges: [{ text: doc.getText() }],
+        });
+      }, 180);
+      changeTimers.set(key, { timer, doc });
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       const fname = path.basename(doc.fileName).toLowerCase();
       if (doc.languageId === 'sqf') {
         const key = doc.uri.toString();
-        if (changeTimers.has(key)) {
-          clearTimeout(changeTimers.get(key));
+        const existing = changeTimers.get(key);
+        if (existing) {
+          clearTimeout(existing.timer);
           changeTimers.delete(key);
         }
       }
-      if (doc.languageId === 'sqf' || fname === 'description.ext' || fname === 'config.cpp' || fname.endsWith('.hpp') || fname.endsWith('.ext')) {
+      if (doc.languageId === 'sqf' || fname === 'description.ext' || fname === 'config.cpp' || fname.endsWith('.hpp') || fname.endsWith('.ext') || fname.endsWith('.yml')) {
         client.sendNotification('textDocument/didSave', {
           textDocument: { uri: doc.uri.toString() },
           text: doc.getText(),
@@ -330,8 +369,9 @@ async function activate(context) {
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId !== 'sqf') return;
       const key = doc.uri.toString();
-      if (changeTimers.has(key)) {
-        clearTimeout(changeTimers.get(key));
+      const existing = changeTimers.get(key);
+      if (existing) {
+        clearTimeout(existing.timer);
         changeTimers.delete(key);
       }
       client.sendNotification('textDocument/didClose', {
@@ -340,8 +380,23 @@ async function activate(context) {
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('sqfLinter')) {
+        const nextSettings = getSettings();
+        if (nextSettings.hemttCompatibilityActive !== lastHemttCompatActive) {
+          lastHemttCompatActive = nextSettings.hemttCompatibilityActive;
+          logHemttCompatStatus(nextSettings);
+        }
         client.sendNotification('workspace/didChangeConfiguration', {
-          settings: getSettings(),
+          settings: nextSettings,
+        });
+      }
+    }),
+    vscode.extensions.onDidChange(() => {
+      const nextSettings = getSettings();
+      if (nextSettings.hemttCompatibilityActive !== lastHemttCompatActive) {
+        lastHemttCompatActive = nextSettings.hemttCompatibilityActive;
+        logHemttCompatStatus(nextSettings);
+        client.sendNotification('workspace/didChangeConfiguration', {
+          settings: nextSettings,
         });
       }
     }),
@@ -429,7 +484,7 @@ async function activate(context) {
     ),
     vscode.languages.registerHoverProvider('sqf', {
       async provideHover(doc, position) {
-        flushPendingChange(doc);
+        flushAllPendingChanges();
         const res = await client.sendRequest('textDocument/hover', {
           textDocument: { uri: doc.uri.toString() },
           position: { line: position.line, character: position.character },
@@ -451,7 +506,7 @@ async function activate(context) {
     }),
     vscode.languages.registerDefinitionProvider('sqf', {
       async provideDefinition(doc, position) {
-        flushPendingChange(doc);
+        flushAllPendingChanges();
         const res = await client.sendRequest('textDocument/definition', {
           textDocument: { uri: doc.uri.toString() },
           position: { line: position.line, character: position.character },
@@ -470,7 +525,7 @@ async function activate(context) {
       'sqf',
       {
         async provideCompletionItems(doc, position) {
-          flushPendingChange(doc);
+          flushAllPendingChanges();
           const res = await client.sendRequest('textDocument/completion', {
             textDocument: { uri: doc.uri.toString() },
             position: { line: position.line, character: position.character },
